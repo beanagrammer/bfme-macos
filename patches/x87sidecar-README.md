@@ -121,6 +121,24 @@ undefined and this makes no attempt to match.
 
 ## The fsin residual
 
+**It is not a precision problem, and the measurement says so.** Over 500,000
+samples: `fsin` 6 differing rows, `fptan` 10, `fsincos` 7, `fcos` 1. Each of
+those 24 inputs computed to 140 decimal digits and correctly rounded to 53
+bits gives: **ours is the correctly rounded answer on 13 of them, Rosetta's
+on 11.** Both implementations are inside one ulp of the truth and disagree
+about which side. A more accurate sine moves the 13 and leaves the 11.
+
+The only way to zero is to compute what Rosetta computes. That routine is at
+file offset `0x13b34`-`0x14664` in
+`/Library/Apple/usr/libexec/oah/libRosettaRuntime`: 716 instructions, **zero
+floating-point instructions**, reducing by 2/pi as `0xDBC095777A5CF72D` and
+subtracting `0x921FB54442D18469`. Find it again by grepping `otool -tV` for
+`movk ... #0x243f, lsl #48`. A scalar call into it avoids what broke
+`X87_STOCK_OPS`, which handed over whole blocks and lost the x87 stack.
+
+### What the residual looks like from outside
+
+
 Two inputs in 20000 still differ, both by 1 ulp. The cause is settled, and it
 is not something this patch can fix.
 
