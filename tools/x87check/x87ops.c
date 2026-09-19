@@ -123,6 +123,29 @@ int main(int argc, char **argv) {
         printf("dot %016llX %016llX %016llX %016llX\n", double_to_bits(a),
                double_to_bits(b), double_to_bits(c), double_to_bits(r));
     }
+
+    /* fldpi loads a 64-bit-mantissa pi. The JIT stores ST as a double, so it
+       has 11 fewer bits, and the difference survives into any product even
+       though the product itself is rounded to 53 bits. This is the shape that
+       matters: load the constant, multiply, store. */
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldpi\n\t" "fldl %1\n\t" "fmulp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pimul %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "fdivp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pidiv %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldln2\n\t" "fldl %1\n\t" "fmulp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("ln2mul %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
     fflush(stdout);
     return 0;
 }

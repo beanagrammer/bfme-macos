@@ -12,7 +12,11 @@ P="${0:A:h:h}"
 R="$P/bfme run"; T="$P/tools/wintool/wintool.exe"; IS="$P/tools/imgstat.py"
 G="$HOME/.wine-aio-custom/drive_c/BFME1"; LOG="$OUT/${LABEL}.log"; PH="$OUT/${LABEL}_phases.txt"
 W="Battle for Middle-earth"; : > "$PH"
-SW="${SCRW:-1600}"
+# Click coordinates were calibrated at 1600 wide and are scaled from there.
+# The game runs at 2560x1440 (the Arena hardcodes that), so defaulting to 1600
+# puts every click on empty background and the run stalls at the main menu
+# looking exactly like a slow load. Default to the real width instead.
+SW="${SCRW:-2560}"
 sx(){ echo $(( $1 * SW / 1600 )); }
 alive(){ pgrep -f lotrbfme.exe >/dev/null; }
 fpsn(){ local c; c=$(grep -ac approx "$LOG" 2>/dev/null); [ -z "$c" ] && c=0; echo "$c"; }
