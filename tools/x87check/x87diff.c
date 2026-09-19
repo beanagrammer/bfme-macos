@@ -74,6 +74,30 @@ int main(int argc, char **argv) {
     UNARY("fsqrt", "fsqrt");          /* expected to agree: the control */
     UNARY("f2xm1", "f2xm1");
 
+    /* fptan and fsincos push a second value; the block count from X87_OPLOG
+       shows BFME reaches both (fptan in 15 translated blocks), which an older
+       note in the README denied. Take the value the game would use: fptan
+       leaves tan(x) in ST(1) and a literal 1.0 on top, fsincos leaves sin in
+       ST(1) and cos on top. */
+    for (long i = 0; i < n; i++) {
+        double x = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fptan\n\t" "fstp %%st(0)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(x) : "st");
+        printf("fptan %016llX %016llX\n", double_to_bits(x), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double x = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fsincos\n\t" "fstpl %0\n\t" "fstp %%st(0)"
+                         : "=m"(r) : "m"(x) : "st");
+        printf("fsincos_cos %016llX %016llX\n", double_to_bits(x), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double x = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fsincos\n\t" "fstp %%st(0)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(x) : "st");
+        printf("fsincos_sin %016llX %016llX\n", double_to_bits(x), double_to_bits(r));
+    }
+
     /* Two-operand forms print BOTH inputs: an earlier version xored them
        together, which made the failing cases impossible to reproduce. */
     for (long i = 0; i < n; i++) {

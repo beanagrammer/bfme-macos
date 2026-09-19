@@ -2,9 +2,8 @@
 
 `x87sidecar-0002-exact-trig.patch` applies to
 [athei/x87sidecar](https://github.com/athei/x87sidecar) at **v1.6.0** and adds
-`X87_EXACT=1`, which makes `fsin`, `fcos`, `fpatan` and `fyl2xp1` match real
-x87 for about a tenth of a second of extra level load and no measurable frame
-rate.
+`X87_EXACT=1`, which makes every x87 transcendental BFME reaches match real x87
+for about a tenth of a second of extra level load and no measurable frame rate.
 
 ## Why
 
@@ -62,17 +61,57 @@ Same machine, same script, back to back, at 2560x1440:
 | **this patch, `X87_EXACT=1`** | **18.96 s** | **38.5 fps** |
 | JIT disabled entirely | 311.5 s | 33.8 fps |
 
-Agreement with real x87, 20000 cases per opcode:
+Agreement with real x87. The block counts come from `X87_OPLOG=1` over one
+real skirmish, counting distinct translated blocks that contain the opcode:
 
-| opcode | sites in BFME | fast path | this patch |
+| opcode | blocks | fast path | this patch |
 | --- | --- | --- | --- |
-| `fsin` | 9 | 63% differ | **0.01% differ** |
-| `fcos` | 7 | 70% differ | **0%** |
-| `fpatan` | 5 | 29% differ | **0%** |
-| `fyl2xp1` | 4 | 50% differ (in domain) | **0%** |
+| `fsin` | 67 | 63% differ | 0.01% |
+| `fcos` | 59 | 70% differ | 0.01% |
+| `fpatan` | 17 | 29% differ | **0%** |
+| `fptan` | 15 | 39% differ | 0.03% |
+| `fsincos` | 2 | 0% | 0% |
+| `fyl2xp1` | 1 | 50% differ (in domain) | **0%** |
+| `f2xm1` | 1 | 67% differ | **0%** in domain |
+| `fldl2e` then `fmulp` | 1 | 22% differ | unfixed, see below |
+| `fldpi` | 1 | 25% differ when used | unfixed, see below |
 | `fsqrt` | -- | 0% (the control) | 0% |
-| `f2xm1` | 0 | 67% differ | 67% differ, not reached |
-| `fldpi` | 1 | not looked at | |
+
+## What the block counts corrected
+
+An earlier version of this file said BFME "never reaches `f2xm1`, `fyl2x`,
+`fptan`, `fprem` or `fsincos`". That was wrong, and it was load-bearing:
+`fptan` is the fourth most common transcendental in the game and was 39% wrong.
+Everything else here was being tuned while the second largest divergence sat
+unmeasured.
+
+`X87_OPLOG=1` prints, once per distinct block, any translated block containing
+an opcode the JIT cannot reproduce exactly, with the whole instruction sequence
+around it. Run it over an actual match rather than reasoning about which
+opcodes a game "should" use.
+
+## fptan
+
+Same 66-bit pi reduction as `fsin`, and tan has period pi so there is no
+quadrant sign to undo. The part that is not obvious is that sin and cos cannot
+simply be divided: near +-pi/2 the cosine series cancels to nothing and the
+quotient loses every bit. Folding |r| into a quarter period and swapping which
+series is the numerator holds the denominator above 0.7. The fold decision has
+to be taken twice, under a saved NZCV each time, because the values it selects
+between do not exist when it is first made.
+
+## f2xm1
+
+Correctly rounded, so the only trick is avoiding the cancellation that forming
+`2^x` and subtracting 1 would cause for small x -- which is the whole reason
+the instruction exists. With `T = 2^(j/8)` from a table and `v = x - j/8`
+exact:
+
+    2^x - 1 = (T - 1) + T * (2^v - 1)
+
+and the second factor comes from a series with no constant term, so nothing
+cancels. Exact on 4153/4153 inside `|x| <= 1`. Outside that the instruction is
+undefined and this makes no attempt to match.
 
 ## The fsin residual
 
@@ -181,6 +220,44 @@ zero**: the x87 state is destroyed, not just the listed opcode's result. An
 earlier note in this file claimed the mechanism was sound and only needed
 `cache.invalidate()` on the None path. That was wrong, and testing it takes two
 minutes with `x87diff.exe` -- do that before believing it again.
+
+## Reproducing a desync locally
+
+Two clients on one Mac, in separate Wine prefixes, will play each other over
+LAN and show the real "Out of Synch" dialog. This is the test that matters, and
+it does not need a second machine or another online game.
+
+* One client runs the JIT under test. The other runs `BFME_NO_X87=1`, pure
+  Rosetta, which is the stand-in for a Windows opponent.
+* The clients need **different serials**. Two prefixes cloned from one install
+  share one, and the join fails with "Your serial is already in use". The LAN
+  serial is a uniqueness token, not something validated against EA.
+* Different player names too, or the lobby rejects the join.
+* Drive both with `wintool click2`, which posts messages rather than
+  synthesising input, so neither client needs focus and the two windows may
+  overlap. Keyboard input is the exception and does need real activation.
+* Launch them **staggered**. Starting both at once races the two wineservers
+  and one dies with "failed to start wineboot".
+* Identify which process is which by a prefix-private open file. The game data
+  is shared through APFS clones, so `lsof` reports the same paths for both.
+
+The part that cost the most: **capture densely and keep every frame.** The
+dialog appears and the match then falls back to a score screen that looks like
+an ordinary end of game. Sampling every 30 seconds into one overwritten file
+misses it completely and produces a confident, wrong conclusion that the match
+merely timed out. Two frames a second into numbered files, reviewed as a
+contact sheet, catches it.
+
+No `CLIENT_DESYNC_*.txt` is written for this, so a file-based check is not
+enough on its own.
+
+## Installing a rebuilt sidecar
+
+Delete the old one before copying, do not overwrite in place. Overwriting a
+binary that is currently mapped invalidates its code signature, and every
+later launch then fails with "Application could not be started, or no
+application associated with the specified file" -- which reads like a broken
+Wine prefix and is not.
 
 ## Verifying a change
 

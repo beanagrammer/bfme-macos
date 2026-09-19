@@ -13,10 +13,10 @@
                                        // per-op emitters for isolated (run==1) fld/fst/fstp[m
      uint8_t enable_fma_contract;      // X87_ENABLE_FMA_CONTRACT   fold fmul+fadd/fsub into one[m
 [1mdiff --git a/rosetta_core/include/rosetta_core/TranscendentalHelper.h b/rosetta_core/include/rosetta_core/TranscendentalHelper.h[m
-[1mindex 9db4c5e..126b96e 100644[m
+[1mindex 9db4c5e..4b41bec 100644[m
 [1m--- a/rosetta_core/include/rosetta_core/TranscendentalHelper.h[m
 [1m+++ b/rosetta_core/include/rosetta_core/TranscendentalHelper.h[m
-[36m@@ -100,6 +100,53 @@[m [mstruct alignas(8) TranscendentalConstants {[m
+[36m@@ -100,6 +100,77 @@[m [mstruct alignas(8) TranscendentalConstants {[m
      double tan_half_pi_lo;   // 0x1.1a62633145c07p-54 = π/2 (low residue)[m
      double tan_shift;        // 0x1.8p52  (round-to-nearest shift trick)[m
      double tan_poly[9];      // poly[0..8] from optimized-routines tan.c[m
@@ -67,6 +67,30 @@
 [32m+[m[32m    double log2_ser[32];[m
 [32m+[m[32m    double x87e_c64;    // 64.0[m
 [32m+[m[32m    double x87e_c1_64;  // 0.015625[m
+[32m+[m
+[32m+[m[32m    // X87_EXACT FPTAN. Same 66-bit pi reduction as FSIN; tan has period pi so[m
+[32m+[m[32m    // there is no quadrant sign to undo. The catch is that sin/cos cannot be[m
+[32m+[m[32m    // divided near +-pi/2, where cos cancels to nothing and the quotient loses[m
+[32m+[m[32m    // every bit, so the argument is folded into a quarter period and the two[m
+[32m+[m[32m    // series swap roles. That keeps the denominator above 0.7 throughout.[m
+[32m+[m[32m    double x87e_cc[24];     // cos series, 12 double-double terms[m
+[32m+[m[32m    double x87e_pi4;        // the fold threshold, double(pi/4)[m
+[32m+[m[32m    double x87e_hpi66_h;    // pi66/2, exact halves of the reduction constant[m
+[32m+[m[32m    double x87e_hpi66_l;[m
+[32m+[m
+[32m+[m[32m    // X87_EXACT F2XM1, which computes 2^x - 1 for |x| <= 1 and is correctly[m
+[32m+[m[32m    // rounded. Forming 2^x and then subtracting 1 would cancel away the answer[m
+[32m+[m[32m    // for small x, which is the whole reason the instruction exists, so it is[m
+[32m+[m[32m    // evaluated as (T - 1) + T*(2^v - 1) with T = 2^(j/8) from the table and[m
+[32m+[m[32m    // the second term from a series with no constant term.[m
+[32m+[m[32m    //[m
+[32m+[m[32m    // 17 real entries (j = -8..8); the rest repeat the edge so that masking the[m
+[32m+[m[32m    // index with 31 cannot read past the end.[m
+[32m+[m[32m    double exp2_tbl_hi[32];[m
+[32m+[m[32m    double exp2_tbl_lo[32];[m
+[32m+[m[32m    double exp2_ser[24];  // (ln2)^(n+1)/(n+1)!, 12 double-double terms[m
+[32m+[m[32m    double x87e_c8;       // 8.0[m
+[32m+[m[32m    double x87e_c1_8;     // 0.125[m
  };[m
  [m
  void set_transcendental_constants_addr(uint64_t addr);[m
@@ -83,7 +107,7 @@
      cfg.enable_fma_contract = env_truthy("X87_ENABLE_FMA_CONTRACT") ? 1 : 0;[m
      cfg.enable_fma_reduce = env_default_on("X87_ENABLE_FMA_REDUCE");[m
 [1mdiff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp[m
-[1mindex 1461ac9..2c65892 100644[m
+[1mindex 1461ac9..75fb17d 100644[m
 [1m--- a/rosetta_core/src/TranslatorX87Transcendental.cpp[m
 [1m+++ b/rosetta_core/src/TranslatorX87Transcendental.cpp[m
 [36m@@ -3,11 +3,14 @@[m
@@ -101,7 +125,7 @@
  #include "rosetta_core/TranscendentalHelper.h"[m
  #include "rosetta_core/TranslationResult.h"[m
  #include "rosetta_core/TranslatorHelpers.hpp"[m
-[36m@@ -73,6 +76,27 @@[m [mstruct ConstOff {[m
+[36m@@ -73,6 +76,36 @@[m [mstruct ConstOff {[m
      static constexpr int TanHalfPiLo = 529;[m
      static constexpr int TanShift = 530;[m
      static constexpr int TanPoly0 = 531;  // poly[0..8] contiguous → P(i) = 531 + i[m
@@ -126,10 +150,19 @@
 [32m+[m[32m    static constexpr int Log2Ser0 = 881;   // 16 (hi,lo) pairs -> S(i) = 881 + 2*i[m
 [32m+[m[32m    static constexpr int X87eC64 = 913;[m
 [32m+[m[32m    static constexpr int X87eC1_64 = 914;[m
+[32m+[m[32m    static constexpr int X87eCc0 = 915;    // 12 (hi,lo) pairs -> C(i) = 915 + 2*i[m
+[32m+[m[32m    static constexpr int X87ePi4 = 939;[m
+[32m+[m[32m    static constexpr int X87eHpi66H = 940;[m
+[32m+[m[32m    static constexpr int X87eHpi66L = 941;[m
+[32m+[m[32m    static constexpr int Exp2TblHi = 942;  // [0..31], 17 real entries then padding[m
+[32m+[m[32m    static constexpr int Exp2TblLo = 974;[m
+[32m+[m[32m    static constexpr int Exp2Ser0 = 1006;  // 12 (hi,lo) pairs -> S(i) = 1006 + 2*i[m
+[32m+[m[32m    static constexpr int X87eC8 = 1030;[m
+[32m+[m[32m    static constexpr int X87eC1_8 = 1031;[m
  };[m
  [m
  static_assert(offsetof(rosetta_core::TranscendentalConstants, inv_pi) ==[m
-[36m@@ -297,8 +321,602 @@[m [mvoid emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,[m
+[36m@@ -297,8 +330,611 @@[m [mvoid emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,[m
  // here clobbered guest xmm0 and corrupted any loop accumulating across[m
  // the op.  Peak concurrent pool FPRs: 4 during reduction (Dx,Dn,Dr,Dtmp),[m
  // 7 during the polynomial (Dr,Dy + 5) — matches peak_live_fprs().[m
@@ -362,6 +395,15 @@
 [32m+[m[32mX87E_PIN(ConstOff::Log2Ser0, log2_ser);[m
 [32m+[m[32mX87E_PIN(ConstOff::X87eC64, x87e_c64);[m
 [32m+[m[32mX87E_PIN(ConstOff::X87eC1_64, x87e_c1_64);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87eCc0, x87e_cc);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87ePi4, x87e_pi4);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87eHpi66H, x87e_hpi66_h);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87eHpi66L, x87e_hpi66_l);[m
+[32m+[m[32mX87E_PIN(ConstOff::Exp2TblHi, exp2_tbl_hi);[m
+[32m+[m[32mX87E_PIN(ConstOff::Exp2TblLo, exp2_tbl_lo);[m
+[32m+[m[32mX87E_PIN(ConstOff::Exp2Ser0, exp2_ser);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87eC8, x87e_c8);[m
+[32m+[m[32mX87E_PIN(ConstOff::X87eC1_8, x87e_c1_8);[m
 [32m+[m[32m#undef X87E_PIN[m
 [32m+[m
 [32m+[m[32m// (Dah,Dal) *= (Dbh,Dbl), in place. Dbh/Dbl are clobbered. Six FPRs, all[m
@@ -732,7 +774,147 @@
      // 1. Range reduction → Dr, Xqn.  Last read of Dx.[m
      const int Dn = alloc_free_fpr(a1);[m
      const int Xqn = alloc_free_gpr(a1);[m
-[36m@@ -821,6 +1439,19 @@[m [mint emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
+[36m@@ -410,6 +1046,116 @@[m [mint emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int[m
+ // Returns the pool FPR holding 2^x - 1 (caller stores + frees it).  All[m
+ // working registers come from the scratch pools; internal FPR pressure[m
+ // peaks at 6 (step 10: Dx, Dp_a, Dscale, Dscalem1_a, Dscalem1_b, Dabs).[m
+[32m+[m[32m// Exact F2XM1: 2^x - 1, which x86 defines for |x| <= 1 and rounds correctly.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Forming 2^x and subtracting 1 would cancel the answer away for small x, and[m
+[32m+[m[32m// avoiding that is the entire reason the instruction exists. So with[m
+[32m+[m[32m// T = 2^(j/8) taken from a table and v = x - j/8 exact:[m
+[32m+[m[32m//[m
+[32m+[m[32m//   2^x - 1 = (T - 1) + T * (2^v - 1)[m
+[32m+[m[32m//[m
+[32m+[m[32m// and the second factor comes from a series with no constant term, so nothing[m
+[32m+[m[32m// cancels. |v| <= 1/16 puts the 12-term truncation far below the 64-bit grid[m
+[32m+[m[32m// the result is snapped to.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Takes ownership of Dx_in and reuses it; six more FPRs are allocated.[m
+[32m+[m[32mstatic int emit_x87_exact_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Dx_in,[m
+[32m+[m[32m                                int Xconst) {[m
+[32m+[m[32m    constexpr int kSv = 0;  // v[m
+[32m+[m[32m    constexpr int kSt = 1;  // T[m
+[32m+[m[32m    constexpr int kSe = 3;  // 2^v - 1[m
+[32m+[m[32m    constexpr int kSm = 5;  // scratch pair[m
+[32m+[m[32m    constexpr int kFrame = 64;[m
+[32m+[m[32m    constexpr int kTerms = 12;[m
+[32m+[m
+[32m+[m[32m    const int Dah = Dx_in;[m
+[32m+[m[32m    const int Dal = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Dbh = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Dbl = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds1 = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds2 = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds3 = alloc_free_fpr(a1);[m
+[32m+[m
+[32m+[m[32m    buf.emit(0xD1000000u | (kFrame << 10) | (kX87eSP << 5) | kX87eSP);  // SUB SP,SP,#64[m
+[32m+[m
+[32m+[m[32m    // 1. j = round(8x); c = j/8 exactly; v = x - c exactly. The table index is[m
+[32m+[m[32m    //    masked so an out-of-range x cannot read past the padding.[m
+[32m+[m[32m    const int Xj = alloc_free_gpr(a1);[m
+[32m+[m[32m    const int Xi = alloc_free_gpr(a1);[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87eC8);[m
+[32m+[m[32m    emit_fmul_f64(buf, Ds2, Dah, Ds1);[m
+[32m+[m[32m    emit_frinta_f64(buf, Ds2, Ds2);[m
+[32m+[m[32m    emit_fcvtzs(buf, /*ftype=f64*/ 1, /*is_64bit_int=*/1, Xj, Ds2);[m
+[32m+[m[32m    emit_scvtf_x_to_d(buf, Ds3, Xj);[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87eC1_8);[m
+[32m+[m[32m    emit_fmul_f64(buf, Ds3, Ds3, Ds1);  // c[m
+[32m+[m[32m    emit_fsub_f64(buf, Dal, Dah, Ds3);  // v[m
+[32m+[m[32m    x87e_str(buf, Dal, kSv);[m
+[32m+[m[32m    emit_add_imm(buf, 1, 0, 0, 0, 8, Xj, Xi);[m
+[32m+[m[32m    emit_and_imm(buf, 1, /*Rd=*/Xi, /*N=*/1, /*immr=*/0, /*imms=*/4, /*Rn=*/Xi);  // & 31[m
+[32m+[m[32m    free_gpr(a1, Xj);[m
+[32m+[m[32m    {[m
+[32m+[m[32m        const int Xtbl = alloc_free_gpr(a1);[m
+[32m+[m[32m        x87e_add_off(buf, Xtbl, Xconst, ConstOff::Exp2TblHi * 8);[m
+[32m+[m[32m        emit_fldr_reg(buf, 3, Ds1, Xtbl, Xi, /*LSL #3*/ 1);[m
+[32m+[m[32m        x87e_str(buf, Ds1, kSt);[m
+[32m+[m[32m        x87e_add_off(buf, Xtbl, Xconst, ConstOff::Exp2TblLo * 8);[m
+[32m+[m[32m        emit_fldr_reg(buf, 3, Ds1, Xtbl, Xi, 1);[m
+[32m+[m[32m        x87e_str(buf, Ds1, kSt + 1);[m
+[32m+[m[32m        free_gpr(a1, Xtbl);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    free_gpr(a1, Xi);[m
+[32m+[m
+[32m+[m[32m    // 2. 2^v - 1 = v * P(v), Horner over the series.[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dah, Xconst, ConstOff::Exp2Ser0 + 2 * (kTerms - 1));[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dal, Xconst, ConstOff::Exp2Ser0 + 2 * (kTerms - 1) + 1);[m
+[32m+[m[32m    for (int n = kTerms - 2; n >= 0; --n) {[m
+[32m+[m[32m        x87e_ldr(buf, Dbh, kSv);[m
+[32m+[m[32m        emit_movi_d_zero(buf, Dbl);[m
+[32m+[m[32m        x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbh, Xconst, ConstOff::Exp2Ser0 + 2 * n);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbl, Xconst, ConstOff::Exp2Ser0 + 2 * n + 1);[m
+[32m+[m[32m        x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    x87e_ldr(buf, Dbh, kSv);[m
+[32m+[m[32m    emit_movi_d_zero(buf, Dbl);[m
+[32m+[m[32m    x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    x87e_str(buf, Dah, kSe);[m
+[32m+[m[32m    x87e_str(buf, Dal, kSe + 1);[m
+[32m+[m
+[32m+[m[32m    // 3. T * (2^v - 1), table first to match the verified model.[m
+[32m+[m[32m    x87e_ldr(buf, Dah, kSt);[m
+[32m+[m[32m    x87e_ldr(buf, Dal, kSt + 1);[m
+[32m+[m[32m    x87e_ldr(buf, Dbh, kSe);[m
+[32m+[m[32m    x87e_ldr(buf, Dbl, kSe + 1);[m
+[32m+[m[32m    x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    x87e_str(buf, Dah, kSm);[m
+[32m+[m[32m    x87e_str(buf, Dal, kSm + 1);[m
+[32m+[m
+[32m+[m[32m    // 4. (T - 1) + that.[m
+[32m+[m[32m    x87e_ldr(buf, Dah, kSt);[m
+[32m+[m[32m    x87e_ldr(buf, Dal, kSt + 1);[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dbh, Xconst, ConstOff::X87eOne);[m
+[32m+[m[32m    emit_fneg_f64(buf, Dbh, Dbh);[m
+[32m+[m[32m    emit_movi_d_zero(buf, Dbl);[m
+[32m+[m[32m    x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    x87e_ldr(buf, Dbh, kSm);[m
+[32m+[m[32m    x87e_ldr(buf, Dbl, kSm + 1);[m
+[32m+[m[32m    x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m
+[32m+[m[32m    x87e_round64_then_53(a1, buf, Dah, Dal, Ds1, Ds2, Ds3, /*Dsum=*/Dbh);[m
+[32m+[m
+[32m+[m[32m    buf.emit(0x91000000u | (kFrame << 10) | (kX87eSP << 5) | kX87eSP);  // ADD SP,SP,#64[m
+[32m+[m
+[32m+[m[32m    free_fpr(a1, Ds3);[m
+[32m+[m[32m    free_fpr(a1, Ds2);[m
+[32m+[m[32m    free_fpr(a1, Ds1);[m
+[32m+[m[32m    free_fpr(a1, Dbl);[m
+[32m+[m[32m    free_fpr(a1, Dbh);[m
+[32m+[m[32m    free_fpr(a1, Dal);[m
+[32m+[m[32m    return Dah;[m
+[32m+[m[32m}[m
+[32m+[m
+ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,[m
+                       int Wd_tmp) {[m
+     const int Xst_base = x87_get_st_base(a1);[m
+[36m@@ -425,6 +1171,22 @@[m [mint emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
+     assert(consts_addr != 0 && "transcendental constants not installed");[m
+     emit_movz_movk_abs64(buf, Xconst, consts_addr);[m
+ [m
+[32m+[m[32m    if (x87_exact_on()) {[m
+[32m+[m[32m        // Reuses the input and allocates six more FPRs; alloc_free_fpr asserts[m
+[32m+[m[32m        // rather than failing soft, so check before committing.[m
+[32m+[m[32m        if (__builtin_popcount(a1.free_fpr_mask) >= 6) {[m
+[32m+[m[32m            const int Dres = emit_x87_exact_f2xm1(a1, buf, Dx, Xconst);[m
+[32m+[m[32m            free_gpr(a1, Xconst);[m
+[32m+[m[32m            return Dres;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        static int short_of_regs = 0;[m
+[32m+[m[32m        if (++short_of_regs <= 5 || short_of_regs % 1000 == 0) {[m
+[32m+[m[32m            fprintf(stderr, "[x87exact] f2xm1: only %d FPRs free, fell back to the fast path (#%d)\n",[m
+[32m+[m[32m                    __builtin_popcount(a1.free_fpr_mask), short_of_regs);[m
+[32m+[m[32m            fflush(stderr);[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m
+     // 3. Range reduction via shift trick: z = x + shift; n = z - shift; u = bits(z); r = x - n[m
+     const int Dz_then_n = alloc_free_fpr(a1);[m
+     const int Dshift = alloc_free_fpr(a1);[m
+[36m@@ -821,6 +1583,19 @@[m [mint emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
  // polynomial peak).  Caller keeps ownership of Xconst.[m
  int emit_inline_fpatan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in, int Dx_in,[m
                              int Xconst) {[m
@@ -752,7 +934,209 @@
      // 1. sign_xy = (bits(x) ^ bits(y)) & 0x8000000000000000[m
      const int Xsign_xy = alloc_free_gpr(a1);[m
      {[m
-[36m@@ -1255,6 +1886,198 @@[m [mint emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
+[36m@@ -1005,7 +1780,201 @@[m [mint emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
+ // ownership (frees it after its last read in step 4, before the step-6[m
+ // peak-pressure window).  Caller keeps ownership of Xconst.  Does NOT[m
+ // clear C0..C3; the wrapper does.[m
+[32m+[m[32m// Exact FPTAN. The caller pushes the 1.0 that x86 pushes alongside.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Same 66-bit pi reduction as FSIN. tan has period pi, so the odd-multiple sign[m
+[32m+[m[32m// flip FSIN applies is not wanted here; only the sign of the reduced argument[m
+[32m+[m[32m// carries through.[m
+[32m+[m[32m//[m
+[32m+[m[32m// The part that is not obvious: sin and cos cannot simply be divided. Near[m
+[32m+[m[32m// +-pi/2 the cosine series cancels to nothing and the quotient loses every bit[m
+[32m+[m[32m// of the answer. So |r| is folded into a quarter period and the two series swap[m
+[32m+[m[32m// roles, which holds the denominator above 0.7 everywhere. The fold decision is[m
+[32m+[m[32m// taken twice, under a saved NZCV each time, because the values it selects[m
+[32m+[m[32m// between are not computed until much later.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Takes ownership of Dx_in and reuses it as one of the seven FPRs the[m
+[32m+[m[32m// double-double arithmetic needs; six more are allocated.[m
+[32m+[m[32mstatic int emit_x87_exact_tan(TranslationResult& a1, AssemblerBuffer& buf, int Dx_in,[m
+[32m+[m[32m                              int Xconst) {[m
+[32m+[m[32m    constexpr int kSb = 0;    // divisor pair for dd_div[m
+[32m+[m[32m    constexpr int kSq = 2;    // three quotient terms[m
+[32m+[m[32m    constexpr int kSa = 5;    // |r|[m
+[32m+[m[32m    constexpr int kSg = 7;    // the folded series argument[m
+[32m+[m[32m    constexpr int kS2 = 9;    // its square[m
+[32m+[m[32m    constexpr int kSs = 11;   // sin(arg)[m
+[32m+[m[32m    constexpr int kSc = 13;   // cos(arg)[m
+[32m+[m[32m    constexpr int kSsg = 15;  // sign of r, as -0.0 or +0.0[m
+[32m+[m[32m    constexpr int kFrame = 128;[m
+[32m+[m[32m    constexpr int kTerms = 12;[m
+[32m+[m
+[32m+[m[32m    const int Dah = Dx_in;[m
+[32m+[m[32m    const int Dal = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Dbh = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Dbl = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds1 = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds2 = alloc_free_fpr(a1);[m
+[32m+[m[32m    const int Ds3 = alloc_free_fpr(a1);[m
+[32m+[m
+[32m+[m[32m    buf.emit(0xD1000000u | (kFrame << 10) | (kX87eSP << 5) | kX87eSP);  // SUB SP,SP,#128[m
+[32m+[m
+[32m+[m[32m    // 1. r = x - n*pi66, double-double.[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87eInvPi66);[m
+[32m+[m[32m    emit_fmul_f64(buf, Dbh, Dah, Ds1);[m
+[32m+[m[32m    emit_frinta_f64(buf, Dbh, Dbh);  // Dbh = n[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87ePi66_1);[m
+[32m+[m[32m    x87e_two_prod(buf, Ds2, Ds3, Dbh, Ds1);[m
+[32m+[m[32m    emit_fneg_f64(buf, Ds2, Ds2);[m
+[32m+[m[32m    x87e_two_sum(buf, /*Ds=*/Dal, /*De=*/Dbl, /*Da=*/Dah, /*Db=*/Ds2, /*Dt=*/Ds1);[m
+[32m+[m[32m    emit_fsub_f64(buf, Dbl, Dbl, Ds3);[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87ePi66_2);[m
+[32m+[m[32m    x87e_two_prod(buf, Ds2, Ds3, Dbh, Ds1);[m
+[32m+[m[32m    emit_fneg_f64(buf, Ds2, Ds2);[m
+[32m+[m[32m    emit_fneg_f64(buf, Ds3, Ds3);[m
+[32m+[m[32m    x87e_dd_add6(buf, Dal, Dbl, Ds2, Ds3, Ds1, Dbh);[m
+[32m+[m[32m    emit_fmov_f64(buf, Ds1, Dal);  // settle r into (Dah, Dal)[m
+[32m+[m[32m    emit_fmov_f64(buf, Dal, Dbl);[m
+[32m+[m[32m    emit_fmov_f64(buf, Dah, Ds1);[m
+[32m+[m
+[32m+[m[32m    // 2. Park the sign of r, then take |r| by flipping both halves.[m
+[32m+[m[32m    {[m
+[32m+[m[32m        const int Xs = alloc_free_gpr(a1);[m
+[32m+[m[32m        emit_fmov_d_to_x(buf, Xs, Dah);[m
+[32m+[m[32m        emit_and_imm(buf, 1, /*Rd=*/Xs, /*N=*/1, /*immr=*/1, /*imms=*/0, /*Rn=*/Xs);[m
+[32m+[m[32m        emit_fmov_x_to_d(buf, Ds1, Xs);[m
+[32m+[m[32m        x87e_str(buf, Ds1, kSsg);[m
+[32m+[m[32m        free_gpr(a1, Xs);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    x87e_apply_sign_slot(a1, buf, Dah, Dal, kSsg, Ds1);[m
+[32m+[m[32m    x87e_str(buf, Dah, kSa);[m
+[32m+[m[32m    x87e_str(buf, Dal, kSa + 1);[m
+[32m+[m
+[32m+[m[32m    // 3. d = pi66/2 - |r|, then choose the series argument while the flags hold.[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds1, Xconst, ConstOff::X87eHpi66H);[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Ds2, Xconst, ConstOff::X87eHpi66L);[m
+[32m+[m[32m    emit_fneg_f64(buf, Dbh, Dah);[m
+[32m+[m[32m    emit_fneg_f64(buf, Dbl, Dal);[m
+[32m+[m[32m    emit_fmov_f64(buf, Dah, Ds1);[m
+[32m+[m[32m    emit_fmov_f64(buf, Dal, Ds2);[m
+[32m+[m[32m    x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    {[m
+[32m+[m[32m        const int Xn = alloc_free_gpr(a1);[m
+[32m+[m[32m        emit_mrs_nzcv(buf, Xn);[m
+[32m+[m[32m        x87e_ldr(buf, Ds1, kSa);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Ds2, Xconst, ConstOff::X87ePi4);[m
+[32m+[m[32m        emit_fcmp_f64(buf, Ds1, Ds2);  // GT <=> |r| > pi/4, so fold[m
+[32m+[m[32m        x87e_ldr(buf, Ds3, kSa + 1);[m
+[32m+[m[32m        emit_fcsel_f64(buf, Dbh, Dah, Ds1, /*GT*/ 12);[m
+[32m+[m[32m        emit_fcsel_f64(buf, Dbl, Dal, Ds3, /*GT*/ 12);[m
+[32m+[m[32m        emit_msr_nzcv(buf, Xn);[m
+[32m+[m[32m        free_gpr(a1, Xn);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    x87e_str(buf, Dbh, kSg);[m
+[32m+[m[32m    x87e_str(buf, Dbl, kSg + 1);[m
+[32m+[m
+[32m+[m[32m    // 4. arg^2, shared by both series.[m
+[32m+[m[32m    emit_fmov_f64(buf, Dah, Dbh);[m
+[32m+[m[32m    emit_fmov_f64(buf, Dal, Dbl);[m
+[32m+[m[32m    x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    x87e_str(buf, Dah, kS2);[m
+[32m+[m[32m    x87e_str(buf, Dal, kS2 + 1);[m
+[32m+[m
+[32m+[m[32m    // 5. sin(arg) = arg * S(arg^2).[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dah, Xconst, ConstOff::X87eSc0 + 2 * (kTerms - 1));[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dal, Xconst, ConstOff::X87eSc0 + 2 * (kTerms - 1) + 1);[m
+[32m+[m[32m    for (int k = kTerms - 2; k >= 0; --k) {[m
+[32m+[m[32m        x87e_ldr(buf, Dbh, kS2);[m
+[32m+[m[32m        x87e_ldr(buf, Dbl, kS2 + 1);[m
+[32m+[m[32m        x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbh, Xconst, ConstOff::X87eSc0 + 2 * k);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbl, Xconst, ConstOff::X87eSc0 + 2 * k + 1);[m
+[32m+[m[32m        x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    x87e_ldr(buf, Dbh, kSg);[m
+[32m+[m[32m    x87e_ldr(buf, Dbl, kSg + 1);[m
+[32m+[m[32m    x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    x87e_str(buf, Dah, kSs);[m
+[32m+[m[32m    x87e_str(buf, Dal, kSs + 1);[m
+[32m+[m
+[32m+[m[32m    // 6. cos(arg) = C(arg^2).[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dah, Xconst, ConstOff::X87eCc0 + 2 * (kTerms - 1));[m
+[32m+[m[32m    emit_fldr_imm(buf, 3, Dal, Xconst, ConstOff::X87eCc0 + 2 * (kTerms - 1) + 1);[m
+[32m+[m[32m    for (int k = kTerms - 2; k >= 0; --k) {[m
+[32m+[m[32m        x87e_ldr(buf, Dbh, kS2);[m
+[32m+[m[32m        x87e_ldr(buf, Dbl, kS2 + 1);[m
+[32m+[m[32m        x87e_dd_mul6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbh, Xconst, ConstOff::X87eCc0 + 2 * k);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Dbl, Xconst, ConstOff::X87eCc0 + 2 * k + 1);[m
+[32m+[m[32m        x87e_dd_add6(buf, Dah, Dal, Dbh, Dbl, Ds1, Ds2);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    x87e_str(buf, Dah, kSc);[m
+[32m+[m[32m    x87e_str(buf, Dal, kSc + 1);[m
+[32m+[m
+[32m+[m[32m    // 7. Folded means tan = cos/sin rather than sin/cos. Retake the comparison:[m
+[32m+[m[32m    //    the values being selected between did not exist when it was first made.[m
+[32m+[m[32m    {[m
+[32m+[m[32m        const int Xn = alloc_free_gpr(a1);[m
+[32m+[m[32m        emit_mrs_nzcv(buf, Xn);[m
+[32m+[m[32m        x87e_ldr(buf, Ds1, kSa);[m
+[32m+[m[32m        emit_fldr_imm(buf, 3, Ds2, Xconst, ConstOff::X87ePi4);[m
+[32m+[m[32m        emit_fcmp_f64(buf, Ds1, Ds2);[m
+[32m+[m[32m        x87e_ldr(buf, Dah, kSs);[m
+[32m+[m[32m        x87e_ldr(buf, Dal, kSs + 1);[m
+[32m+[m[32m        x87e_ldr(buf, Dbh, kSc);[m
+[32m+[m[32m        x87e_ldr(buf, Dbl, kSc + 1);[m
+[32m+[m[32m        emit_fcsel_f64(buf, Ds1, Dbh, Dah, /*GT*/ 12);  // numerator[m
+[32m+[m[32m        emit_fcsel_f64(buf, Ds2, Dbl, Dal, /*GT*/ 12);[m
+[32m+[m[32m        emit_fcsel_f64(buf, Ds3, Dah, Dbh, /*GT*/ 12);  // denominator[m
+[32m+[m[32m        x87e_str(buf, Ds3, kSb);[m
+[32m+[m[32m        emit_fcsel_f64(buf, Ds3, Dal, Dbl, /*GT*/ 12);[m
+[32m+[m[32m        x87e_str(buf, Ds3, kSb + 1);[m
+[32m+[m[32m        emit_msr_nzcv(buf, Xn);[m
+[32m+[m[32m        free_gpr(a1, Xn);[m
+[32m+[m[32m        emit_fmov_f64(buf, Dah, Ds1);[m
+[32m+[m[32m        emit_fmov_f64(buf, Dal, Ds2);[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    // 8. Divide, collapse through the 64-bit grid, put the sign back.[m
+[32m+[m[32m    x87e_dd_div(buf, Dah, Dal, kSb, kSq, Dbh, Dbl, Ds1, Ds2, Ds3);[m
+[32m+[m[32m    x87e_round64_then_53(a1, buf, Dah, Dal, Ds1, Ds2, Ds3, /*Dsum=*/Dbh);[m
+[32m+[m[32m    {[m
+[32m+[m[32m        const int Xm = alloc_free_gpr(a1);[m
+[32m+[m[32m        const int Xt = alloc_free_gpr(a1);[m
+[32m+[m[32m        x87e_ldr(buf, Ds1, kSsg);[m
+[32m+[m[32m        emit_fmov_d_to_x(buf, Xm, Ds1);[m
+[32m+[m[32m        emit_fmov_d_to_x(buf, Xt, Dah);[m
+[32m+[m[32m        emit_logical_shifted_reg(buf, 1, /*EOR*/ 2, 0, 0, Xm, 0, Xt, Xt);[m
+[32m+[m[32m        emit_fmov_x_to_d(buf, Dah, Xt);[m
+[32m+[m[32m        free_gpr(a1, Xt);[m
+[32m+[m[32m        free_gpr(a1, Xm);[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    buf.emit(0x91000000u | (kFrame << 10) | (kX87eSP << 5) | kX87eSP);  // ADD SP,SP,#128[m
+[32m+[m
+[32m+[m[32m    free_fpr(a1, Ds3);[m
+[32m+[m[32m    free_fpr(a1, Ds2);[m
+[32m+[m[32m    free_fpr(a1, Ds1);[m
+[32m+[m[32m    free_fpr(a1, Dbl);[m
+[32m+[m[32m    free_fpr(a1, Dbh);[m
+[32m+[m[32m    free_fpr(a1, Dal);[m
+[32m+[m[32m    return Dah;[m
+[32m+[m[32m}[m
+[32m+[m
+ int emit_inline_fptan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dx_in, int Xconst) {[m
+[32m+[m[32m    if (x87_exact_on()) {[m
+[32m+[m[32m        // Reuses the input and allocates six more FPRs; alloc_free_fpr asserts[m
+[32m+[m[32m        // rather than failing soft, so check before committing.[m
+[32m+[m[32m        if (__builtin_popcount(a1.free_fpr_mask) >= 6) {[m
+[32m+[m[32m            return emit_x87_exact_tan(a1, buf, Dx_in, Xconst);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        static int short_of_regs = 0;[m
+[32m+[m[32m        if (++short_of_regs <= 5 || short_of_regs % 1000 == 0) {[m
+[32m+[m[32m            fprintf(stderr, "[x87exact] fptan: only %d FPRs free, fell back to the fast path (#%d)\n",[m
+[32m+[m[32m                    __builtin_popcount(a1.free_fpr_mask), short_of_regs);[m
+[32m+[m[32m            fflush(stderr);[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m
+     // 1. q = round(x · 2/π) via FMA shift trick[m
+     const int Dq = alloc_free_fpr(a1);[m
+     {[m
+[36m@@ -1255,6 +2224,198 @@[m [mint emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
      return Dq;[m
  }[m
  [m
@@ -951,7 +1335,7 @@
  int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,[m
                          int Wd_tmp) {[m
      // x86 fyl2xp1: ST(1) := ST(1) * log2(ST(0) + 1); pop.  x87 spec[m
-[36m@@ -1287,6 +2110,27 @@[m [mint emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,[m
+[36m@@ -1287,6 +2448,27 @@[m [mint emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,[m
      const int Dy = alloc_free_fpr(a1);[m
      emit_load_st(buf, Xbase, Wd_top, depth_st1, Wd_tmp, Dy, Xst_base);[m
  [m
@@ -980,10 +1364,10 @@
      {[m
          const int Done = alloc_free_fpr(a1);[m
 [1mdiff --git a/rosetta_loader/src/main.cpp b/rosetta_loader/src/main.cpp[m
-[1mindex c526c02..e55fa15 100644[m
+[1mindex c526c02..76fae67 100644[m
 [1m--- a/rosetta_loader/src/main.cpp[m
 [1m+++ b/rosetta_loader/src/main.cpp[m
-[36m@@ -1990,6 +1990,54 @@[m [mint main(int argc, char* argv[]) try {[m
+[36m@@ -1990,6 +1990,63 @@[m [mint main(int argc, char* argv[]) try {[m
                      0x1.289f22964a03cp-11,[m
                      0x1.4e4fd14147622p-12,[m
                  },[m
@@ -1035,6 +1419,74 @@
 [32m+[m[32m            .log2_ser = {0x1.71547652b82fep+0, 0x1.777d0ffda0d24p-56, -0x1.71547652b82fep-1, -0x1.777d0ffda0d24p-57, 0x1.ec709dc3a03fdp-2, 0x1.d27f05548af0cp-56, -0x1.71547652b82fep-2, -0x1.777d0ffda0d24p-58, 0x1.2776c50ef9bfep-2, 0x1.e4b29ccc535d4p-56, -0x1.ec709dc3a03fdp-3, -0x1.d27f05548af0cp-57, 0x1.a61762a7aded9p-3, 0x1.fb22e490ee2f0p-58, -0x1.71547652b82fep-3, -0x1.777d0ffda0d24p-59, 0x1.484b13d7c02a9p-3, -0x1.e55fc724e0a2cp-61, -0x1.2776c50ef9bfep-3, -0x1.e4b29ccc535d4p-57, 0x1.0c9a84994022dp-3, 0x1.42b91d166906ap-58, -0x1.ec709dc3a03fdp-4, -0x1.d27f05548af0cp-58, 0x1.c68f568d31760p-4, 0x1.ce23c4e96378ep-60, -0x1.a61762a7aded9p-4, -0x1.fb22e490ee2f0p-59, 0x1.89f3b1694cffep-4, -0x1.2339777c86c81p-61, -0x1.71547652b82fep-4, -0x1.777d0ffda0d24p-60},[m
 [32m+[m[32m            .x87e_c64 = 0x1p+6,[m
 [32m+[m[32m            .x87e_c1_64 = 0x1p-6,[m
+[32m+[m[32m            .x87e_cc = {0x1.0000000000000p+0, 0x0.0p+0, -0x1.0000000000000p-1, 0x0.0p+0, 0x1.5555555555555p-5, 0x1.5555555555555p-59, -0x1.6c16c16c16c17p-10, 0x1.f49f49f49f49fp-65, 0x1.a01a01a01a01ap-16, 0x1.a01a01a01a01ap-76, -0x1.27e4fb7789f5cp-22, -0x1.cbbc05b4fa99ap-76, 0x1.1eed8eff8d898p-29, -0x1.2aec959e14c06p-83, -0x1.93974a8c07c9dp-37, -0x1.05d6f8a2efd1fp-92, 0x1.ae7f3e733b81fp-45, 0x1.1d8656b0ee8cbp-101, -0x1.6827863b97d97p-53, -0x1.eec01221a8b0bp-107, 0x1.e542ba4020225p-62, 0x1.ea72b4afe3c2fp-120, -0x1.0ce396db7f853p-70, 0x1.aebcdbd20331cp-124},[m
+[32m+[m[32m            .x87e_pi4 = 0x1.921fb54442d18p-1,[m
+[32m+[m[32m            .x87e_hpi66_h = 0x1.921fb54442d18p+0,[m
+[32m+[m[32m            .x87e_hpi66_l = 0x1.1a60000000000p-54,[m
+[32m+[m[32m            .exp2_tbl_hi = {0x1.0000000000000p-1, 0x1.172b83c7d517bp-1, 0x1.306fe0a31b715p-1, 0x1.4bfdad5362a27p-1, 0x1.6a09e667f3bcdp-1, 0x1.8ace5422aa0dbp-1, 0x1.ae89f995ad3adp-1, 0x1.d5818dcfba487p-1, 0x1.0000000000000p+0, 0x1.172b83c7d517bp+0, 0x1.306fe0a31b715p+0, 0x1.4bfdad5362a27p+0, 0x1.6a09e667f3bcdp+0, 0x1.8ace5422aa0dbp+0, 0x1.ae89f995ad3adp+0, 0x1.d5818dcfba487p+0, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1, 0x1.0000000000000p+1},[m
+[32m+[m[32m            .exp2_tbl_lo = {0x0.0p+0, -0x1.19041b9d78a76p-56, 0x1.6f46ad23182e4p-56, 0x1.d4397afec42e2p-57, -0x1.bdd3413b26456p-55, 0x1.6e9f156864b27p-55, 0x1.7a1cd345dcc81p-55, 0x1.2ed02d75b3707p-56, 0x0.0p+0, -0x1.19041b9d78a76p-55, 0x1.6f46ad23182e4p-55, 0x1.d4397afec42e2p-56, -0x1.bdd3413b26456p-54, 0x1.6e9f156864b27p-54, 0x1.7a1cd345dcc81p-54, 0x1.2ed02d75b3707p-55, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0, 0x0.0p+0},[m
+[32m+[m[32m            .exp2_ser = {0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56, 0x1.ebfbdff82c58fp-3, -0x1.5e43a53e44da3p-57, 0x1.c6b08d704a0c0p-5, -0x1.d331627513351p-59, 0x1.3b2ab6fba4e77p-7, 0x1.4e65df05a9f75p-62, 0x1.5d87fe78a6731p-10, 0x1.0717f69a514bfp-66, 0x1.430912f86c787p-13, 0x1.bd2c2a261ac8dp-67, 0x1.ffcbfc588b0c7p-17, -0x1.e53ab8cde09c6p-71, 0x1.62c0223a5c824p-20, -0x1.3800cfc92c41ep-79, 0x1.b5253d395e7c4p-24, -0x1.2dac78d2d8038p-79, 0x1.e4cf5158b8ecap-28, -0x1.204bc4d5a312dp-85, 0x1.e8cac7351bb25p-32, -0x1.f8543350dc6f6p-87, 0x1.c3bd650fc2986p-36, -0x1.d4a9781e85d12p-92},[m
+[32m+[m[32m            .x87e_c8 = 0x1p+3,[m
+[32m+[m[32m            .x87e_c1_8 = 0x1p-3,[m
          };[m
          const uint64_t constsAddr =[m
              (padStartAddr + blobs.handler.size() + 0x7) & ~static_cast<uint64_t>(0x7);[m
+[1mdiff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp[m
+[1mindex e105286..2e50f02 100644[m
+[1m--- a/rosetta_loader/src/sidecar.cpp[m
+[1m+++ b/rosetta_loader/src/sidecar.cpp[m
+[36m@@ -9,6 +9,7 @@[m
+ #include <unistd.h>[m
+ [m
+ #include <algorithm>[m
+[32m+[m[32m#include <set>[m
+ #include <array>[m
+ #include <atomic>[m
+ #include <cstdarg>[m
+[36m@@ -2380,6 +2381,46 @@[m [mTranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate[m
+     dumpBlockIfNew(parentTask, reinterpret_cast<uint64_t>(tr.ir_module_data), req.block,[m
+                    localIR, req.num_instrs);[m
+ [m
+[32m+[m[32m    // X87_OPLOG=1 reports, once per distinct block, any block containing an[m
+[32m+[m[32m    // opcode whose result the JIT cannot reproduce exactly, together with the[m
+[32m+[m[32m    // instructions around it. x87sidecar stores every x87 register as a double[m
+[32m+[m[32m    // and drops the 80-bit format, so the constant loads (which carry a 64-bit[m
+[32m+[m[32m    // mantissa) lose 11 bits the moment anything consumes them. Knowing whether[m
+[32m+[m[32m    // the game reaches those, and what consumes them, is the difference between[m
+[32m+[m[32m    // fixing a real desync and guessing.[m
+[32m+[m[32m    if (getenv("X87_OPLOG") != nullptr) {[m
+[32m+[m[32m        static std::set<uint64_t> seen;[m
+[32m+[m[32m        static const char* kRisky[] = {"fldpi", "fldln2", "fldl2e", "fldlg2", "fldl2t",[m
+[32m+[m[32m                                       "fsin",  "fcos",   "fpatan", "fyl2xp1", "f2xm1",[m
+[32m+[m[32m                                       "fyl2x", "fptan",  "fsincos", "fprem"};[m
+[32m+[m[32m        bool risky = false;[m
+[32m+[m[32m        for (uint64_t i = 0; i < req.num_instrs && !risky; ++i) {[m
+[32m+[m[32m            const uint16_t op = localIR[i].opcode();[m
+[32m+[m[32m            const char* nm = (op < kOpcodeNames.size()) ? kOpcodeNames[op] : nullptr;[m
+[32m+[m[32m            for (const char* r : kRisky) {[m
+[32m+[m[32m                if (nm != nullptr && strcmp(nm, r) == 0) { risky = true; break; }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (risky) {[m
+[32m+[m[32m            if (!irc.hash_valid) {[m
+[32m+[m[32m                irc.hash = profile::hash_ir_stream(localIR, req.num_instrs);[m
+[32m+[m[32m                irc.hash_valid = true;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (seen.insert(irc.hash).second) {[m
+[32m+[m[32m                std::string line = "[x87oplog] block " + std::to_string(irc.hash) + ":";[m
+[32m+[m[32m                for (uint64_t i = 0; i < req.num_instrs; ++i) {[m
+[32m+[m[32m                    const uint16_t op = localIR[i].opcode();[m
+[32m+[m[32m                    const char* nm = (op < kOpcodeNames.size()) ? kOpcodeNames[op] : "?";[m
+[32m+[m[32m                    line += " ";[m
+[32m+[m[32m                    line += (nm != nullptr ? nm : "?");[m
+[32m+[m[32m                }[m
+[32m+[m[32m                line += "\n";[m
+[32m+[m[32m                fputs(line.c_str(), stdout);[m
+[32m+[m[32m                fflush(stdout);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m
+     // X87_STOCK_HASH_LIST / X87_STOCK_OPS hand whole blocks to stock, by[m
+     // IR-content hash (profile::hash_ir_stream, the key the bridge and[m
+     // rollback lists use) or by contained opcode.  Under wow64 the sidecar[m
