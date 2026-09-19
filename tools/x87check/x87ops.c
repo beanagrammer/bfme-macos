@@ -146,6 +146,29 @@ int main(int argc, char **argv) {
                          : "=m"(r) : "m"(a) : "st");
         printf("ln2mul %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
     }
+
+    /* The shape the game actually uses, from X87_OPLOG: the value is loaded
+       first and the CONSTANT second, so the constant load is the one that
+       fuses with the multiply. The pimul case above loads them the other way
+       round and exercises a different path. */
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldl2e\n\t" "fmulp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("l2emul %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "fmulp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pimul2 %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "fdivp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pidiv2 %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
     fflush(stdout);
     return 0;
 }
