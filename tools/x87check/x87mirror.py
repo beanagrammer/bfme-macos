@@ -30,6 +30,11 @@ fyl2xp1    x87 forms 1+x rounded to a 64-bit mantissa and takes log2 of THAT.
            The fast path instead works to preserve a small x's significance,
            which is what the instruction is advertised for and is not what the
            hardware does. Reproducing the loss is the whole fix.
+fptan      same reduction as fsin, no quadrant sign (tan has period pi), but
+           sin and cos cannot be divided near +-pi/2 where the cosine cancels
+           away. Fold into a quarter period and swap the two series.
+f2xm1      correctly rounded; evaluate as (T-1) + T*(2^v - 1) so that small x
+           does not cancel, which is the reason the instruction exists.
 
 All three finish by snapping the double-double onto the 64-bit grid before the
 final round to 53, because x87 lands its result in an 80-bit register first.
@@ -196,6 +201,24 @@ LOG2_TBL = [
 ]
 LOG2_SER = [ddsplit(LOG2E * D((-1) ** i) / D(i + 1)) for i in range(LOG2_NTERM)]
 
+EXP2_NSEG, EXP2_NTERM = 8, 12
+EXP2_TBL = [ddsplit(D(2) ** (D(min(max(i - 8, -8), 8)) / 8)) for i in range(32)]
+EXP2_SER = [ddsplit(LOG2E ** 0 * (D(2).ln() ** (n + 1)) / D(math.factorial(n + 1)))
+            for n in range(EXP2_NTERM)]
+
+TAN_NTERM = 12
+TAN_SIN = []
+TAN_COS = []
+for _k in range(TAN_NTERM):
+    _c = F((-1) ** _k, math.factorial(2 * _k + 1))
+    _h = float(_c)
+    TAN_SIN.append((_h, float(_c - F(_h))))
+    _c = F((-1) ** _k, math.factorial(2 * _k))
+    _h = float(_c)
+    TAN_COS.append((_h, float(_c - F(_h))))
+HPI66_H, HPI66_L = PI66_1 * 0.5, PI66_2 * 0.5
+PI4 = float.fromhex("0x1.921fb54442d18p-1")
+
 SIGN = 1 << 63
 
 
@@ -299,14 +322,63 @@ def emu_yl2xp1(y, x):
     return round64_then_53(rh, rl)
 
 
+def round_lo_keep(vh, vl):
+    return round_lo_to_64(vh, vl)
+
+
+def emu_tan(x):
+    n = frinta(x * INV_PI66)
+    p, e = two_prod(n, PI66_1)
+    rh, rl = two_sum(x, -p)
+    rl = rl - e
+    p2, e2 = two_prod(n, PI66_2)
+    rh, rl = dd_add(rh, rl, -p2, -e2)
+    sgn = bits(rh) & SIGN
+    ah, al = xorbits(rh, sgn), xorbits(rl, sgn)      # |r|
+    dh, dl = dd_add(HPI66_H, HPI66_L, -ah, -al)      # pi66/2 - |r|
+    fold = ah > PI4
+    bh, bl = (dh, dl) if fold else (ah, al)
+    q2h, q2l = dd_mul(bh, bl, bh, bl)
+    sh, sl = TAN_SIN[TAN_NTERM - 1]
+    for k in range(TAN_NTERM - 2, -1, -1):
+        sh, sl = dd_mul(sh, sl, q2h, q2l)
+        sh, sl = dd_add(sh, sl, *TAN_SIN[k])
+    sh, sl = dd_mul(sh, sl, bh, bl)
+    ch, cl = TAN_COS[TAN_NTERM - 1]
+    for k in range(TAN_NTERM - 2, -1, -1):
+        ch, cl = dd_mul(ch, cl, q2h, q2l)
+        ch, cl = dd_add(ch, cl, *TAN_COS[k])
+    nh, nl = (ch, cl) if fold else (sh, sl)
+    deh, del_ = (sh, sl) if fold else (ch, cl)
+    th, tl = dd_div(nh, nl, deh, del_)
+    return xorbits(round64_then_53(th, tl), sgn)
+
+
+def emu_f2xm1(x):
+    j = int(frinta(x * 8.0))
+    idx = (j + 8) & 31
+    v = x - float(j) / 8.0                            # exact
+    ph, pl = EXP2_SER[EXP2_NTERM - 1]
+    for n in range(EXP2_NTERM - 2, -1, -1):
+        ph, pl = dd_mul(ph, pl, v, 0.0)
+        ph, pl = dd_add(ph, pl, *EXP2_SER[n])
+    eh, el = dd_mul(ph, pl, v, 0.0)                   # 2^v - 1
+    th, tl = EXP2_TBL[idx]
+    mh, ml = dd_mul(th, tl, eh, el)
+    sh, sl = dd_add(th, tl, -1.0, 0.0)
+    rh, rl = dd_add(sh, sl, mh, ml)
+    return round64_then_53(rh, rl)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__.strip().splitlines()[2].strip())
-    rows = {"fsin": [], "fcos": [], "fpatan": [], "fyl2xp1": []}
+    rows = {"fsin": [], "fcos": [], "fptan": [], "f2xm1": [],
+            "fpatan": [], "fyl2xp1": []}
     with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
         for line in fh:
             f = line.split()
-            if len(f) == 3 and f[0] in ("fsin", "fcos"):
+            if len(f) == 3 and f[0] in ("fsin", "fcos", "fptan", "f2xm1"):
                 rows[f[0]].append((f[1], None, f[2]))
             elif len(f) == 4 and f[0] in ("fpatan", "fyl2xp1"):
                 rows[f[0]].append((f[1], f[2], f[3]))
@@ -318,26 +390,36 @@ def main():
             print(f"  {op:8s} no cases in the reference")
             continue
         ok = 0
+        tested = 0
         shown = []
         for a, b, want in cases:
             if op == "fsin":
                 got = emu_sincos(tod(a))
             elif op == "fcos":
                 got = emu_sincos(tod(a), cos=True)
+            elif op == "fptan":
+                got = emu_tan(tod(a))
+            elif op == "f2xm1":
+                if abs(tod(a)) > 1.0:
+                    continue        # undefined outside its domain, not counted
+                got = emu_f2xm1(tod(a))
             elif op == "fpatan":
                 got = emu_atan2(tod(a), tod(b))
             else:
                 if tod(b) <= -1.0:
                     continue
                 got = emu_yl2xp1(tod(a), tod(b))
+            tested += 1
             if bits(got) == int(want, 16):
                 ok += 1
             elif len(shown) < 3:
                 shown.append((a, b, bits(got), int(want, 16)))
-        rate = 100.0 * (len(cases) - ok) / len(cases)
+        n = tested if tested else len(cases)
+        rate = 100.0 * (n - ok) / n
         worst = max(worst, rate)
-        print(f"  {op:8s} {ok}/{len(cases)}  {100.0 * ok / len(cases):7.3f}%  "
-              f"({len(cases) - ok} differ)")
+        skipped = len(cases) - n
+        note = f", {skipped} outside the defined domain" if skipped else ""
+        print(f"  {op:8s} {ok}/{n}  {100.0 * ok / n:7.3f}%  ({n - ok} differ{note})")
         for a, b, g, w in shown:
             operands = a if b is None else f"{a} {b}"
             print(f"      {operands}  got {g:016X} want {w:016X}")
