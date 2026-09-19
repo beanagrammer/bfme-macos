@@ -37,9 +37,25 @@ static u64 double_to_bits(double d) { u64 u; memcpy(&u, &d, 8); return u; }
 /* A spread of magnitudes a game actually uses: angles, unit coordinates,
  * normalised vectors and the odd large value, rather than uniform bit patterns
  * that would be mostly NaNs and denormals. */
+/* "narrow" restricts sampling to |x| <= 2pi. A game's angles live there, and
+   the wide sampler's +-10000 bucket is a different question: reducing an
+   argument that large needs more bits of pi than either implementation's
+   constant carries, so a disagreement there says nothing about the angles
+   BFME actually computes. Both numbers are worth having separately. */
+static int g_narrow = 0;
+
 static double sample(void) {
     u64 r = rnd();
     int bucket = (int)(r & 7);
+    if (g_narrow) {
+        double mm = (double)((r >> 11) & 0xFFFFFFFFULL) / 4294967296.0;
+        switch (bucket & 3) {
+            case 0: return mm * 12.566370614359172 - 6.283185307179586;  /* +-2pi */
+            case 1: return mm * 2.0 - 1.0;
+            case 2: return mm * 3.141592653589793 - 1.5707963267948966;
+            default: return mm * 1.5707963267948966;
+        }
+    }
     double m = (double)((r >> 11) & 0xFFFFFFFFULL) / 4294967296.0;  /* [0,1) */
     switch (bucket) {
         case 0: return m * 6.283185307179586 - 3.141592653589793;   /* +-pi   */
@@ -66,6 +82,7 @@ static double sample(void) {
 
 int main(int argc, char **argv) {
     long n = (argc > 1) ? atol(argv[1]) : 20000;
+    g_narrow = (argc > 2 && strcmp(argv[2], "narrow") == 0);
     unsigned short cw = 0x027F;
     __asm__ volatile("fldcw %0" :: "m"(cw));
 

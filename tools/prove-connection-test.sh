@@ -7,7 +7,7 @@
 set -u
 OUT="${1:?}"; N="${2:-12}"; mkdir -p "$OUT"
 P="${0:A:h:h}"
-R="$P/run-custom-wine.sh"; T="$P/tools/wintool/wintool.exe"; W="$P/tools/winlist"
+R=("$P/bfme" run); T="$P/tools/wintool/wintool.exe"; W="$P/tools/winlist"
 PFX="$HOME/.wine-aio-custom"
 G="$PFX/drive_c/BFME1"; AL="$G/arenaapilog.txt"
 FLAG="$PFX/drive_c/users/beanagrammer/AppData/Roaming/BFME Competetive Arena/Settings/arena_onlineTestCompletedForBFME1.json"
@@ -23,7 +23,7 @@ rm -f "$FLAG"
 echo "flag present after delete: $([ -f "$FLAG" ] && echo YES || echo no)"
 
 echo "== launching arena =="
-( "$R" "$ARENA" > "$OUT/arena.log" 2>&1 & )
+( "${R[@]}" "$ARENA" > "$OUT/arena.log" 2>&1 & )
 for i in $(seq 1 30); do sleep 3; pgrep -f "BfmeFoundationProject_OnlineArena.exe" >/dev/null && break; done
 sleep 25
 APID=$(pgrep -f "BfmeFoundationProject_OnlineArena.exe" | head -1); echo "arena pid $APID"
@@ -31,11 +31,11 @@ osascript -e "tell application \"System Events\" to set frontmost of (first proc
 sleep 3
 
 DUR=$(( N * 75 + 500 ))
-( "$R" "$T" pin "lotrbfme" $DUR ) > "$OUT/pin.log" 2>&1 &
+( "${R[@]}" "$T" pin "lotrbfme" $DUR ) > "$OUT/pin.log" 2>&1 &
 PINPID=$!
 trap "kill $PINPID 2>/dev/null" EXIT
 
-click(){ "$R" "$T" hwclick "Online Arena" "$1" "$2" >/dev/null 2>&1; }
+click(){ "${R[@]}" "$T" hwclick "Online Arena" "$1" "$2" >/dev/null 2>&1; }
 snap(){ ID=$("$W" 2>/dev/null | grep -i "Online Arena" | head -1 | sed 's/id=\([0-9]*\).*/\1/')
         [ -n "$ID" ] && screencapture -x -o -l "$ID" "$OUT/$1.png" 2>/dev/null
         [ -f "$OUT/$1.png" ] && sips -s format png -Z 950 "$OUT/$1.png" --out "$OUT/${1}v.png" >/dev/null 2>&1; }

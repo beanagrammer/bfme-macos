@@ -113,15 +113,43 @@ index 9db4c5e..867433a 100644
 +
  }  // namespace rosetta_core
 diff --git a/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp b/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
-index 30c3c70..ac5919b 100644
+index 30c3c70..0919b54 100644
 --- a/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
 +++ b/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
-@@ -83,6 +83,19 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
+@@ -83,6 +83,49 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
  // Both share three helpers internally (emit_trig_range_reduce,
  // emit_sin_poly_estrin, emit_apply_qn_sign) — see the .cpp.  Return the
  // pool FPR holding the result (caller stores + frees).
 +// True when X87_EXACT=1 asked for results that match real x87.
 +bool x87e_exact_enabled();
++
++// Ops for x87e_m80_arith, in terms of what the popping instruction does to
++// ST(1) once the 80-bit value v has been pushed as ST(0).
++enum X87M80Op {
++    kX87M80Add,    // ST(1) + v
++    kX87M80Sub,    // ST(1) - v
++    kX87M80SubR,   // v - ST(1)
++    kX87M80Mul,    // ST(1) * v
++    kX87M80Div,    // ST(1) / v
++    kX87M80DivR,   // v / ST(1)
++    kX87M80ProbeHi,  // debugging: yield the split's high half
++    kX87M80ProbeLo,  // debugging: yield the split's low half
++};
++
++// Splits the 80-bit value in (Xmant, Wse) into an exact double-double, then
++// applies it to Dst0. Two calls rather than one because the split wants three
++// scratch GPRs and a fusion site has only five; keeping the two phases apart
++// lets the caller load ST(0) after the split has handed those back.
++// x87e_m80_split clobbers Xmant and Wse and allocates the returned FPR pair;
++// x87e_m80_apply frees it.
++void x87e_m80_split(TranslationResult& a1, AssemblerBuffer& buf, int Xmant, int Wse, int* Dvh_out,
++                    int* Dvl_out);
++void x87e_m80_apply(TranslationResult& a1, AssemblerBuffer& buf, int Dvh, int Dvl, int Dst0,
++                    int op);
++// Same, with both operands exact. Add, sub and mul only. Result in Dah.
++void x87e_m80_apply_dd(TranslationResult& a1, AssemblerBuffer& buf, int Dah, int Dal, int Dvh,
++                       int Dvl, int op);
++
 +
 +// Address of the writable 80-bit shadow page, 0 when there is none.
 +uint64_t x87e_shadow_addr();
@@ -131,6 +159,8 @@ index 30c3c70..ac5919b 100644
 +// file is double[8] and cannot hold the value itself.
 +void x87e_save_f80(TranslationResult& a1, AssemblerBuffer& buf, int Dmant, int Dse, int Dval,
 +                   int Wkey);
++void x87e_save_f80_const(TranslationResult& a1, AssemblerBuffer& buf, uint64_t mant, uint64_t se,
++                         uint64_t val, int Wkey);
 +void x87e_restore_f80(TranslationResult& a1, AssemblerBuffer& buf, int Xaddr, int Dval, int Wkey);
 +
  int emit_inline_fsin(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
@@ -176,10 +206,71 @@ index 7d02a5d..0ff8a56 100644
 +
  }  // namespace rosetta_core
 diff --git a/rosetta_core/src/TranslatorX87.cpp b/rosetta_core/src/TranslatorX87.cpp
-index d4e1b3b..d1625a0 100644
+index d4e1b3b..40d967a 100644
 --- a/rosetta_core/src/TranslatorX87.cpp
 +++ b/rosetta_core/src/TranslatorX87.cpp
-@@ -251,6 +251,22 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
+@@ -105,7 +105,8 @@ auto translate_fld1(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+ //
+ // Shared static helper — keeps each translate_fldXX to a single call.
+ // =============================================================================
+-static void translate_fld_const(TranslationResult* a1, uint64_t bits) {
++static void translate_fld_const(TranslationResult* a1, uint64_t bits, uint64_t f80_mant = 0,
++                                uint64_t f80_se = 0) {
+     AssemblerBuffer& buf = a1->insn_buf;
+     auto [Xbase, Wd_top] = x87_begin(*a1, buf);
+     const int Xst_base = x87_get_st_base(*a1);
+@@ -119,35 +120,44 @@ static void translate_fld_const(TranslationResult* a1, uint64_t bits) {
+ 
+     emit_f64_const(buf, Dd_val, bits, Wd_tmp);
+     emit_store_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dd_val, Xst_base);
+-
+     free_fpr(*a1, Dd_val);
++
++    // X87_EXACT: record the constant's full 64-bit mantissa, so an 80-bit
++    // store of it writes what x87 holds rather than the double's 53 bits.
++    if (f80_se != 0) {
++        const int Wkey = alloc_free_gpr(*a1);
++        emit_phys_index(buf, Wd_top, resolve_depth(*a1, 0), Wkey);
++        x87e_save_f80_const(*a1, buf, f80_mant, f80_se, bits, Wkey);
++        free_gpr(*a1, Wkey);
++    }
++
+     x87_end(*a1, buf, Xbase, Wd_top, Wd_tmp);
+     free_gpr(*a1, Wd_tmp);
+ }
+ 
+ // FLDL2E — push log2(e) = 0x3FF71547652B82FE
+ auto translate_fldl2e(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+-    translate_fld_const(a1, 0x3FF71547652B82FEULL);
++    translate_fld_const(a1, 0x3FF71547652B82FEULL, /*mant=*/0xB8AA3B295C17F0BCULL, /*se=*/0x3FFFULL);
+ }
+ 
+ // FLDL2T — push log2(10) = 0x400A934F0979A371
+ auto translate_fldl2t(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+-    translate_fld_const(a1, 0x400A934F0979A371ULL);
++    translate_fld_const(a1, 0x400A934F0979A371ULL, /*mant=*/0xD49A784BCD1B8AFEULL, /*se=*/0x4000ULL);
+ }
+ 
+ // FLDLG2 — push log10(2) = 0x3FD34413509F79FF
+ auto translate_fldlg2(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+-    translate_fld_const(a1, 0x3FD34413509F79FFULL);
++    translate_fld_const(a1, 0x3FD34413509F79FFULL, /*mant=*/0x9A209A84FBCFF799ULL, /*se=*/0x3FFDULL);
+ }
+ 
+ // FLDLN2 — push ln(2) = 0x3FE62E42FEFA39EF
+ auto translate_fldln2(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+-    translate_fld_const(a1, 0x3FE62E42FEFA39EFULL);
++    translate_fld_const(a1, 0x3FE62E42FEFA39EFULL, /*mant=*/0xB17217F7D1CF79ACULL, /*se=*/0x3FFEULL);
+ }
+ 
+ // FLDPI — push pi = 0x400921FB54442D18
+ auto translate_fldpi(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+-    translate_fld_const(a1, 0x400921FB54442D18ULL);
++    translate_fld_const(a1, 0x400921FB54442D18ULL, /*mant=*/0xC90FDAA22168C235ULL, /*se=*/0x4000ULL);
+ }
+ 
+ // =============================================================================
+@@ -251,6 +261,22 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
                           /*imm12=*/4, Xaddr, Wexp);
          free_gpr(*a1, Xaddr);
  
@@ -202,7 +293,7 @@ index d4e1b3b..d1625a0 100644
          const int Xsign = alloc_free_gpr(*a1);
          const int Wd_aux = alloc_free_gpr(*a1);
  
-@@ -265,6 +281,25 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
+@@ -265,6 +291,25 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
          free_gpr(*a1, Xmant);
  
          emit_store_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dd_val, Xst_base);
@@ -228,7 +319,15 @@ index d4e1b3b..d1625a0 100644
      } else {
          // FLD m64fp — DD /0
          //
-@@ -1352,11 +1387,21 @@ auto translate_fst(TranslationResult* a1, IRInstr* a2) -> void {
+@@ -283,7 +328,6 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
+         emit_store_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dd_val, Xst_base);
+     }
+ 
+-    free_fpr(*a1, Dd_val);
+     x87_end(*a1, buf, Xbase, Wd_top, Wd_tmp);
+     free_gpr(*a1, Wd_tmp);
+ }
+@@ -1352,11 +1396,21 @@ auto translate_fst(TranslationResult* a1, IRInstr* a2) -> void {
          const int Wexp = alloc_free_gpr(*a1);   // exponent → f80 exponent word
  
          emit_f64_to_f80(buf, Xaddr, Dd_src, Xbits, Wexp, Wd_tmp);
@@ -253,7 +352,7 @@ index d4e1b3b..d1625a0 100644
          // Pop (always true for m80fp — there is no non-popping FST m80fp)
          if (is_fstp) {
 diff --git a/rosetta_core/src/TranslatorX87Fusion.cpp b/rosetta_core/src/TranslatorX87Fusion.cpp
-index 051a33e..df7d7a0 100644
+index 051a33e..d206ab9 100644
 --- a/rosetta_core/src/TranslatorX87Fusion.cpp
 +++ b/rosetta_core/src/TranslatorX87Fusion.cpp
 @@ -15,6 +15,7 @@
@@ -264,15 +363,179 @@ index 051a33e..df7d7a0 100644
  #include "rosetta_core/TranslatorX87Helpers.hpp"
  
  namespace TranslatorX87 {
-@@ -199,6 +200,7 @@ static void emit_fld_value(AssemblerBuffer& buf, TranslationResult& a1,
+@@ -199,6 +200,171 @@ static void emit_fld_value(AssemblerBuffer& buf, TranslationResult& a1,
  // Returns 0 if the pair is not fusable (caller translates individually).
  // =============================================================================
  
 +
++// ── X87_EXACT: an 80-bit load consumed straight by arithmetic ──────────────
++//
++// The register file is double[8], so a value loaded from an 80-bit operand is
++// rounded to 53 bits before anything uses it. Real x87 keeps all 64 mantissa
++// bits of the input and rounds only the result, and the two answers differ on
++// about a quarter of operands -- a desync.
++//
++// Where the load and the popping op that consumes it sit in the same block,
++// the pair is emitted as one unit so the value never enters the register file.
++// Two shapes occur:
++//
++//   fld m80 ; <op>p st(1)             net zero: ST(0) <op>= v
++//   fld m80 ; fld m80 ; <op>p st(1)   net one push: ST(0) = a <op> b
++//
++// FWAIT is allowed between any of them. It translates to nothing at all, so
++// consuming it here changes no behaviour, and it appears between a load and
++// its consumer often enough that not skipping it would leave most of the
++// game's 80-bit loads uncorrected.
++static auto try_fuse_fld_m80_arithp(TranslationResult* a1, IRInstr* instrs, int64_t num,
++                                    int64_t idx) -> std::optional<int> {
++    if (!x87e_exact_enabled()) {
++        return std::nullopt;
++    }
++    // Slot 0 and only slot 0. The IR does not clear unused operand slots
++    // between instructions, so slot 1 routinely still holds the last
++    // instruction's memory reference -- an FWAIT comes through carrying a
++    // full copy of the preceding FLD's operands. Accepting an 80-bit operand
++    // found in slot 1 makes this fire on 32-bit loads and read ten bytes from
++    // an address that belongs to some earlier instruction.
++    auto m80_slot = [](IRInstr* in) -> int {
++        if (in->opcode() != kOpcodeName_fld) {
++            return -1;
++        }
++        const auto kd = in->operands[0].kind;
++        const bool is_mem = (kd == IROperandKind::MemRef || kd == IROperandKind::AbsMem);
++        return (is_mem && in->operands[0].mem.size == IROperandSize::S80) ? 0 : -1;
++    };
++    auto is_fld_m80 = [&](IRInstr* in) { return m80_slot(in) >= 0; };
++    if (!is_fld_m80(&instrs[idx])) {
++        return std::nullopt;
++    }
++
++    // Walk forward past FWAIT to whatever really consumes the load.
++    auto next_real = [&](int64_t from) {
++        while (from < num && instrs[from].opcode() == kOpcodeName_wait) {
++            ++from;
++        }
++        return from;
++    };
++    const int64_t second = next_real(idx + 1);
++    if (second >= num) {
++        return std::nullopt;
++    }
++    const bool two_operand = is_fld_m80(&instrs[second]);
++    const int64_t arith_at = two_operand ? next_real(second + 1) : second;
++    if (arith_at >= num) {
++        return std::nullopt;
++    }
++    IRInstr* arithp_instr = &instrs[arith_at];
++
++    int op;
++    switch (arithp_instr->opcode()) {
++        case kOpcodeName_faddp: op = kX87M80Add; break;
++        case kOpcodeName_fsubp: op = kX87M80Sub; break;
++        case kOpcodeName_fsubrp: op = kX87M80SubR; break;
++        case kOpcodeName_fmulp: op = kX87M80Mul; break;
++        case kOpcodeName_fdivp: op = kX87M80Div; break;
++        case kOpcodeName_fdivrp: op = kX87M80DivR; break;
++        default: return std::nullopt;
++    }
++    // Only the ST(1) form cancels the push. Anything else leaves the loaded
++    // value in a register, where its low bits are lost whatever we do here.
++    if (arithp_instr->operands[0].reg.reg.index() != 1) {
++        return std::nullopt;
++    }
++    // The two-operand form carries both values as double-doubles, and dividing
++    // one by the other needs a spare copy of the divisor pair that the FPR
++    // pool cannot supply. Leave it to the ordinary path and say so.
++    const bool is_div = (op == kX87M80Div || op == kX87M80DivR);
++    if (two_operand && is_div) {
++        fprintf(stderr,
++                "[X87_EXACT] fld m80 + fld m80 + divide not fused: no spare FPRs for the "
++                "divisor pair. Both operands keep only 53 of their 64 mantissa bits.\n");
++        return std::nullopt;
++    }
++
++    // The split wants three scratch GPRs on top of the two holding the operand
++    // and the one x87_flush_top uses; the arithmetic wants six FPRs alongside
++    // ST(0) and the operand pair. Falling back is only a return to the old,
++    // inexact path -- but that path desyncs, so say when it happens.
++    const int need_gpr = 5;
++    const int need_fpr = two_operand ? 8 : 7;
++    if (__builtin_popcount(a1->free_gpr_mask & kGprScratchMask) < need_gpr ||
++        __builtin_popcount(a1->free_fpr_mask) < need_fpr) {
++        fprintf(stderr,
++                "[X87_EXACT] fld m80 + opcode %d not fused: %d/%d scratch GPRs, %d/%d FPRs "
++                "free. This operand keeps only 53 of its 64 mantissa bits.\n",
++                static_cast<int>(arithp_instr->opcode()),
++                __builtin_popcount(a1->free_gpr_mask & kGprScratchMask), need_gpr,
++                __builtin_popcount(a1->free_fpr_mask), need_fpr);
++        return std::nullopt;
++    }
++
++    AssemblerBuffer& buf = a1->insn_buf;
++    auto [Xbase, Wd_top] = x87_begin(*a1, buf);
++    const int Xst_base = x87_get_st_base(*a1);
++    int Wd_tmp = alloc_gpr(*a1, 2);
++    x87_flush_top(buf, *a1, Xbase, Wd_top, Wd_tmp);
++
++    // Splits run one at a time and with Wd_tmp released: each needs three
++    // scratch GPRs and only five are free here.
++    auto split_at = [&](int64_t at, int* Dh, int* Dl) {
++        IROperand* mem = &instrs[at].operands[m80_slot(&instrs[at])];
++        const bool addr_is_64 = (mem->mem.addr_size == IROperandSize::S64);
++        const int Xaddr = compute_operand_address(*a1, addr_is_64, mem, GPR::XZR);
++        const int Xmant = alloc_free_gpr(*a1);
++        const int Wse = alloc_free_gpr(*a1);
++        emit_ldr_imm(buf, /*size=*/3, Xmant, Xaddr, 0);
++        emit_ldr_str_imm(buf, /*size=*/1, /*is_fp=*/0, /*opc=LDRH*/ 1, /*imm12=*/4, Xaddr, Wse);
++        free_gpr(*a1, Xaddr);
++        x87e_m80_split(*a1, buf, Xmant, Wse, Dh, Dl);
++        free_gpr(*a1, Wse);
++        free_gpr(*a1, Xmant);
++    };
++
++    free_gpr(*a1, Wd_tmp);
++    int Dvh = -1;
++    int Dvl = -1;
++    int Dah = -1;
++    int Dal = -1;
++    if (two_operand) {
++        split_at(idx, &Dah, &Dal);
++        split_at(second, &Dvh, &Dvl);
++    } else {
++        split_at(idx, &Dvh, &Dvl);
++    }
++    Wd_tmp = alloc_gpr(*a1, 2);
++
++    int consumed = static_cast<int>(arith_at - idx) + 1;
++    if (two_operand) {
++        x87e_m80_apply_dd(*a1, buf, Dah, Dal, Dvh, Dvl, op);
++        free_fpr(*a1, Dvl);
++        free_fpr(*a1, Dvh);
++        free_fpr(*a1, Dal);
++        // Two pushes and one pop leave the result on a stack one deeper.
++        const int Wd_tmp2 = alloc_free_gpr(*a1);
++        x87_push(buf, *a1, Xbase, Wd_top, Wd_tmp, Wd_tmp2);
++        emit_store_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dah, Xst_base);
++        free_gpr(*a1, Wd_tmp2);
++        free_fpr(*a1, Dah);
++    } else {
++        // ST(0) is the value the popping op keeps: no push has happened.
++        const int Dst0 = alloc_free_fpr(*a1);
++        const int Wkey =
++            emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dst0, Xst_base);
++        x87e_m80_apply(*a1, buf, Dvh, Dvl, Dst0, op);
++        emit_store_st_at_offset(buf, Xbase, Wkey, Dst0, Xst_base);
++        free_fpr(*a1, Dst0);
++    }
++    x87_end(*a1, buf, Xbase, Wd_top, Wd_tmp, /*consumed=*/two_operand ? 1 : 0);
++    free_gpr(*a1, Wd_tmp);
++    return consumed;
++}
++
  static auto try_fuse_fld_arithp(TranslationResult* a1, IRInstr* fld_instr, IRInstr* arithp_instr)
      -> std::optional<int> {
      // ── 1. Classify the FLD source ───────────────────────────────────────────
-@@ -2595,6 +2597,7 @@ static auto try_fuse_fstp_fld(TranslationResult* a1, IRInstr* fstp_instr, IRInst
+@@ -2595,6 +2761,7 @@ static auto try_fuse_fstp_fld(TranslationResult* a1, IRInstr* fstp_instr, IRInst
  
  static auto try_fuse_fld_group(TranslationResult* tr, IRInstr* instrs, int64_t num, int64_t idx,
                                 uint64_t disabled_mask) -> std::optional<int> {
@@ -280,11 +543,21 @@ index 051a33e..df7d7a0 100644
      IRInstr* cur = &instrs[idx];
      IRInstr* next = &instrs[idx + 1];  // caller guarantees idx+1 < num
  
+@@ -2639,6 +2806,9 @@ static auto try_fuse_fld_group(TranslationResult* tr, IRInstr* instrs, int64_t n
+ 
+     // 2-instruction fusions
+     if (!fusion_disabled(disabled_mask, FusionId::fld_arithp)) {
++        if (auto r = try_fuse_fld_m80_arithp(tr, instrs, num, idx)) {
++            return r;
++        }
+         if (auto r = try_fuse_fld_arithp(tr, cur, next)) {
+             return r;
+         }
 diff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp
-index 1461ac9..abea4a1 100644
+index 1461ac9..ea5cc5f 100644
 --- a/rosetta_core/src/TranslatorX87Transcendental.cpp
 +++ b/rosetta_core/src/TranslatorX87Transcendental.cpp
-@@ -3,11 +3,14 @@
+@@ -3,14 +3,18 @@
  #include <cassert>
  #include <cstddef>
  #include <cstdint>
@@ -299,7 +572,11 @@ index 1461ac9..abea4a1 100644
  #include "rosetta_core/TranscendentalHelper.h"
  #include "rosetta_core/TranslationResult.h"
  #include "rosetta_core/TranslatorHelpers.hpp"
-@@ -73,6 +76,37 @@ struct ConstOff {
++#include "rosetta_core/TranslatorX87F80.hpp"
+ #include "rosetta_core/TranslatorX87Helpers.hpp"
+ 
+ namespace TranslatorX87 {
+@@ -73,6 +77,37 @@ struct ConstOff {
      static constexpr int TanHalfPiLo = 529;
      static constexpr int TanShift = 530;
      static constexpr int TanPoly0 = 531;  // poly[0..8] contiguous → P(i) = 531 + i
@@ -337,7 +614,7 @@ index 1461ac9..abea4a1 100644
  };
  
  static_assert(offsetof(rosetta_core::TranscendentalConstants, inv_pi) ==
-@@ -297,8 +331,620 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
+@@ -297,8 +332,620 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
  // here clobbered guest xmm0 and corrupted any loop accumulating across
  // the op.  Peak concurrent pool FPRs: 4 during reduction (Dx,Dn,Dr,Dtmp),
  // 7 during the polynomial (Dr,Dy + 5) — matches peak_live_fprs().
@@ -958,7 +1235,7 @@ index 1461ac9..abea4a1 100644
      // 1. Range reduction → Dr, Xqn.  Last read of Dx.
      const int Dn = alloc_free_fpr(a1);
      const int Xqn = alloc_free_gpr(a1);
-@@ -374,6 +1020,112 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
+@@ -374,6 +1021,152 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
      free_gpr(a1, Wd_sw);
  }
  
@@ -1012,6 +1289,46 @@ index 1461ac9..abea4a1 100644
 +    emit_movz_movk_abs64(buf, Xsh, shadow);
 +    emit_fstr_reg(buf, 3, Dval, Xsh, Wkey, 1);
 +    free_gpr(a1, Xsh);
++}
++
++// The same shadow slot, filled from compile-time constants.
++//
++// FLDPI and friends carry a 64-bit mantissa on x87 and land in a double[8]
++// register file, so storing one back at 80 bits wrote eleven zero bits where
++// x87 has real ones -- `fldpi; fstpt` gave 4000C90FDAA22168C000 against
++// x87's ...C235. Arithmetic on the constants is already corrected in the IR
++// lowering; this is the store path, which that correction cannot reach.
++void x87e_save_f80_const(TranslationResult& a1, AssemblerBuffer& buf, uint64_t mant, uint64_t se,
++                         uint64_t val, int Wkey) {
++    if (!x87_exact_on() || rosetta_core::get_x87_shadow_addr() == 0) {
++        return;
++    }
++    if (__builtin_popcount(a1.free_gpr_mask & kGprScratchMask) < 2 ||
++        __builtin_popcount(a1.free_fpr_mask) < 3) {
++        static int n = 0;
++        if (++n <= 5) {
++            fprintf(stderr, "[x87exact] constant load: %d GPRs %d FPRs, low 11 bits dropped (#%d)\n",
++                    __builtin_popcount(a1.free_gpr_mask & kGprScratchMask),
++                    __builtin_popcount(a1.free_fpr_mask), n);
++            fflush(stderr);
++        }
++        return;
++    }
++    const int Xv = alloc_free_gpr(a1);
++    const int Dm = alloc_free_fpr(a1);
++    const int Ds = alloc_free_fpr(a1);
++    const int Dv = alloc_free_fpr(a1);
++    emit_movz_movk_abs64(buf, Xv, mant);
++    emit_fmov_x_to_d(buf, Dm, Xv);
++    emit_movz_movk_abs64(buf, Xv, se);
++    emit_fmov_x_to_d(buf, Ds, Xv);
++    emit_movz_movk_abs64(buf, Xv, val);
++    emit_fmov_x_to_d(buf, Dv, Xv);
++    free_gpr(a1, Xv);
++    x87e_save_f80(a1, buf, Dm, Ds, Dv, Wkey);
++    free_fpr(a1, Dv);
++    free_fpr(a1, Ds);
++    free_fpr(a1, Dm);
 +}
 +
 +void x87e_restore_f80(TranslationResult& a1, AssemblerBuffer& buf, int Xaddr, int Dval, int Wkey) {
@@ -1071,7 +1388,7 @@ index 1461ac9..abea4a1 100644
  int emit_inline_fsin(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                       int Wd_tmp) {
      const int Dres = emit_inline_sin_or_cos(a1, buf, Xbase, Wd_top, Wd_tmp, TrigReduceMode::Sin);
-@@ -410,6 +1162,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
+@@ -410,6 +1203,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
  // Returns the pool FPR holding 2^x - 1 (caller stores + frees it).  All
  // working registers come from the scratch pools; internal FPR pressure
  // peaks at 6 (step 10: Dx, Dp_a, Dscale, Dscalem1_a, Dscalem1_b, Dabs).
@@ -1188,7 +1505,7 @@ index 1461ac9..abea4a1 100644
  int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                        int Wd_tmp) {
      const int Xst_base = x87_get_st_base(a1);
-@@ -425,6 +1287,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -425,6 +1328,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
      assert(consts_addr != 0 && "transcendental constants not installed");
      emit_movz_movk_abs64(buf, Xconst, consts_addr);
  
@@ -1211,7 +1528,7 @@ index 1461ac9..abea4a1 100644
      // 3. Range reduction via shift trick: z = x + shift; n = z - shift; u = bits(z); r = x - n
      const int Dz_then_n = alloc_free_fpr(a1);
      const int Dshift = alloc_free_fpr(a1);
-@@ -821,6 +1699,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -821,6 +1740,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
  // polynomial peak).  Caller keeps ownership of Xconst.
  int emit_inline_fpatan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in, int Dx_in,
                              int Xconst) {
@@ -1231,7 +1548,7 @@ index 1461ac9..abea4a1 100644
      // 1. sign_xy = (bits(x) ^ bits(y)) & 0x8000000000000000
      const int Xsign_xy = alloc_free_gpr(a1);
      {
-@@ -1005,7 +1896,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1005,7 +1937,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
  // ownership (frees it after its last read in step 4, before the step-6
  // peak-pressure window).  Caller keeps ownership of Xconst.  Does NOT
  // clear C0..C3; the wrapper does.
@@ -1433,7 +1750,7 @@ index 1461ac9..abea4a1 100644
      // 1. q = round(x · 2/π) via FMA shift trick
      const int Dq = alloc_free_fpr(a1);
      {
-@@ -1255,6 +2340,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1255,6 +2381,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
      return Dq;
  }
  
@@ -1632,7 +1949,7 @@ index 1461ac9..abea4a1 100644
  int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                          int Wd_tmp) {
      // x86 fyl2xp1: ST(1) := ST(1) * log2(ST(0) + 1); pop.  x87 spec
-@@ -1287,6 +2564,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
+@@ -1287,6 +2605,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
      const int Dy = alloc_free_fpr(a1);
      emit_load_st(buf, Xbase, Wd_top, depth_st1, Wd_tmp, Dy, Xst_base);
  
@@ -1660,6 +1977,274 @@ index 1461ac9..abea4a1 100644
      // Dx := Dx + 1.0   (in-place; the "+1" of fyl2xp1).
      {
          const int Done = alloc_free_fpr(a1);
+@@ -1360,4 +2699,267 @@ auto emit_inline_fsincos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
+     return {Dsin, Dcos};
+ }
+ 
++
++// ── X87_EXACT: arithmetic with an 80-bit memory operand ─────────────────────
++//
++// X87State.st is double[8], so a value loaded from an 80-bit operand loses its
++// bottom 11 mantissa bits before anything uses it. Real x87 keeps them: with
++// PC=53 the *result* is rounded to 53 bits, but the *inputs* are full 64-bit
++// mantissas. Rounding the input first changes the answer on about a quarter of
++// operands, and in lockstep that is a desync.
++//
++// So the operand never enters the register file. Where an FLD of an 80-bit
++// operand is consumed straight away by a popping arithmetic op, the pair is
++// emitted as a unit: the operand is split into an exact double-double, the
++// arithmetic runs at ~106 bits, and the result is rounded once.
++//
++//   v  = mant * 2^(E-63)
++//   hi = the ordinary f80 -> f64 conversion. Reusing it keeps hi bit-identical
++//        to every other path and inherits its handling of zero, denormal,
++//        infinity and NaN.
++//   lo = v - hi = (mant - (mantissa_of(hi) << s)) * 2^(E-63)
++//
++// s is 11, or 12 when the conversion's round-half-up carried out of the top of
++// the mantissa. Taking it from hi's own exponent field covers both with no
++// branch, and the subtraction stays correct in the carry case: there
++// mantissa_of(hi) << 12 is 2^64, and wrapping 64-bit arithmetic gives the
++// right negative residual anyway.
++//
++// lo stays zero for the operands the conversion special-cases, and for
++// exponents where 2^(E-63) would itself be denormal. That is exactly the
++// behaviour this code had before, so those inputs are no worse than they were.
++void x87e_m80_split(TranslationResult& a1, AssemblerBuffer& buf, int Xmant, int Wse, int* Dvh_out,
++                    int* Dvl_out) {
++    const int XZR = 31;
++
++    // ── split (Xmant, Wse) into the exact double-double (Dvh, Dvl) ──────────
++    const int Dm0 = alloc_free_fpr(a1);
++    emit_fmov_x_to_d(buf, Dm0, Xmant);  // the conversion overwrites Xmant
++
++    const int Xsign = alloc_free_gpr(a1);
++    const int Waux = alloc_free_gpr(a1);
++    const int Wtmp = alloc_free_gpr(a1);
++    emit_f80_to_f64_convert(buf, Xmant, Wse, Xsign, Waux, Wtmp);
++    // Xmant = bits(hi);  Wse = the 15-bit exponent;  Xsign = the sign bit.
++    const int Dvh = alloc_free_fpr(a1);
++    emit_fmov_x_to_d(buf, Dvh, Xmant);
++
++    // s = exponent_field(hi) - E + 15371   (11, or 12 after a rounding carry)
++    emit_bitfield(buf, 1, /*UBFM*/ 2, 1, /*immr=*/52, /*imms=*/62, Xmant, Waux);
++    emit_add_sub_shifted_reg(buf, 1, /*is_sub=*/1, 0, /*LSL*/ 0, /*Rm=*/Wse, 0, /*Rn=*/Waux,
++                             /*Rd=*/Waux);
++    emit_add_imm(buf, 1, /*is_sub=*/0, 0, /*<<12*/ 1, 4, Waux, Waux);  // + 16384
++    emit_add_imm(buf, 1, /*is_sub=*/1, 0, 0, 1013, Waux, Waux);        // - 1013 => + 15371
++
++    // mantissa_of(hi), integer bit restored
++    LogicalImmEncoding frac_mask;
++    is_bitmask_immediate(/*is_64bit=*/true, 0x000FFFFFFFFFFFFFULL, frac_mask);
++    emit_and_imm(buf, 1, /*Rd=*/Xmant, frac_mask.N, frac_mask.immr, frac_mask.imms, /*Rn=*/Xmant);
++    LogicalImmEncoding int_bit;
++    is_bitmask_immediate(/*is_64bit=*/true, 1ULL << 52, int_bit);
++    emit_orr_imm(buf, 1, /*Rd=*/Xmant, /*Rn=*/Xmant, int_bit.N, int_bit.immr, int_bit.imms);
++
++    emit_lslv(buf, 1, /*Rm=*/Waux, /*Rn=*/Xmant, /*Rd=*/Xmant);
++    emit_fmov_d_to_x(buf, Wtmp, Dm0);
++    free_fpr(a1, Dm0);
++    emit_add_sub_shifted_reg(buf, 1, /*is_sub=*/1, 0, 0, /*Rm=*/Xmant, 0, /*Rn=*/Wtmp,
++                             /*Rd=*/Xmant);  // residual, signed
++
++    const int Dvl = alloc_free_fpr(a1);
++    emit_scvtf_x_to_d(buf, Dvl, Xmant);  // |residual| <= 2^11, so this is exact
++
++    // Scale by 2^(E-63), as two factors of half the exponent each.
++    //
++    // One constant will not do. Its exponent field is E - 15423, which goes
++    // non-positive below E = 15424 (around 1e-289) where the constant would
++    // have to be denormal and instead encodes as something else entirely. A
++    // fixed offset does not do either: shifting it up by 64 to clear the
++    // bottom makes the top overflow, and the residual times 2^1023 comes back
++    // as infinity for operands near 1e308. Halving the exponent keeps both
++    // factors, and the intermediate product, well inside range at both ends.
++    emit_add_imm(buf, 1, /*is_sub=*/1, 0, /*<<12*/ 1, 4, Wse, Waux);  // - 16384
++    emit_add_imm(buf, 1, /*is_sub=*/1, 0, 0, 62, Waux, Waux);         // - 62 => E - 16446
++    emit_bitfield(buf, 1, /*SBFM*/ 0, 1, /*immr=*/1, /*imms=*/63, Waux, Wtmp);  // ASR #1
++    emit_add_sub_shifted_reg(buf, 1, /*is_sub=*/1, 0, 0, /*Rm=*/Wtmp, 0, /*Rn=*/Waux,
++                             /*Rd=*/Waux);  // the other half
++    emit_add_imm(buf, 1, 0, 0, 0, 1023, Wtmp, Wtmp);
++    emit_add_imm(buf, 1, 0, 0, 0, 1023, Waux, Waux);
++    const int Dsc = alloc_free_fpr(a1);
++    emit_bitfield(buf, 1, /*UBFM*/ 2, 1, /*immr=*/12, /*imms=*/11, Wtmp, Xmant);  // LSL #52
++    emit_fmov_x_to_d(buf, Dsc, Xmant);
++    emit_fmul_f64(buf, Dvl, Dvl, Dsc);
++    emit_bitfield(buf, 1, /*UBFM*/ 2, 1, /*immr=*/12, /*imms=*/11, Waux, Xmant);
++    emit_fmov_x_to_d(buf, Dsc, Xmant);
++    emit_fmul_f64(buf, Dvl, Dvl, Dsc);
++
++    // The residual is a difference of magnitudes; hi already carries the sign.
++    emit_fneg_f64(buf, Dsc, Dvl);
++    emit_add_imm(buf, 1, /*is_sub=*/1, /*set_flags=*/1, 0, 0, Xsign, XZR);  // CMP Xsign, #0
++    emit_fcsel_f64(buf, Dvl, Dsc, Dvl, /*NE*/ 1);
++    free_gpr(a1, Xsign);
++
++    // lo = 0 outside E in [15361, 17406], the exponents where hi is a normal
++    // double. Below that hi is denormal or zero and
++    // above it hi overflows a double, so in both cases the register file
++    // cannot hold the value whatever we do here; leaving lo at zero is exactly
++    // the behaviour this code had before, rather than a new wrong answer.
++    // Written as one unsigned range test, which also catches E = 0 and
++    // E = 0x7FFF.
++    emit_fmov_x_to_d(buf, Dsc, XZR);                                  // +0.0
++    emit_add_imm(buf, 1, /*is_sub=*/1, 0, /*<<12*/ 1, 3, Wse, Waux);  // - 12288
++    emit_add_imm(buf, 1, /*is_sub=*/1, 0, 0, 3073, Waux, Waux);       // - 3073 => - 15361
++    emit_add_imm(buf, 1, /*is_sub=*/1, /*set_flags=*/1, 0, 2045, Waux, XZR);
++    emit_fcsel_f64(buf, Dvl, Dvl, Dsc, /*LS*/ 9);
++    free_fpr(a1, Dsc);
++    free_gpr(a1, Wtmp);
++    free_gpr(a1, Waux);
++    *Dvh_out = Dvh;
++    *Dvl_out = Dvl;
++}
++
++// The arithmetic half: pure floating point, so it needs no GPRs and can run
++// after the split has released its three.
++// result = base + correction, except where adding the correction would make
++// the answer worse rather than better:
++//   correction == 0  -- the add turns -0.0 into +0.0, so 0 * a negative
++//                       operand comes back with the wrong sign of zero.
++//   base not finite -- when the product overflows, two_prod's FMA subtracts
++//                      the infinity from the exact finite product and leaves
++//                      the correction at the opposite infinity, so the sum is
++//                      NaN. base is already the signed infinity x87 returns.
++//                      Testing the correction is not enough here: it is
++//                      infinite, not NaN, so an unordered test on it passes.
++//                      base - base is the finiteness test, NaN only when base
++//                      is infinite or already NaN.
++static void x87e_m80_finish(AssemblerBuffer& buf, int Dout, int Dbase, int Dcorr, int Dtmp) {
++    emit_fadd_f64(buf, Dtmp, Dbase, Dcorr);
++    emit_fcmp_zero_f64(buf, Dcorr);
++    emit_fcsel_f64(buf, Dout, Dtmp, Dbase, /*NE*/ 1);
++    emit_fsub_f64(buf, Dtmp, Dbase, Dbase);
++    emit_fcmp_zero_f64(buf, Dtmp);
++    emit_fcsel_f64(buf, Dout, Dbase, Dout, /*VS, i.e. unordered*/ 6);
++}
++
++void x87e_m80_apply(TranslationResult& a1, AssemblerBuffer& buf, int Dvh, int Dvl, int Dst0,
++                    int op) {
++    const int Rh = alloc_free_fpr(a1);
++    const int Rl = alloc_free_fpr(a1);
++    switch (op) {
++        case kX87M80Sub:  // ST(1) = ST(1) - v
++            emit_fneg_f64(buf, Dvh, Dvh);
++            emit_fneg_f64(buf, Dvl, Dvl);
++            [[fallthrough]];
++        case kX87M80Add: {
++            const int Dt = alloc_free_fpr(a1);
++            x87e_two_sum(buf, Rh, Rl, Dst0, Dvh, Dt);
++            emit_fadd_f64(buf, Rl, Rl, Dvl);
++            x87e_m80_finish(buf, Dst0, Rh, Rl, Dt);
++            free_fpr(a1, Dt);
++            break;
++        }
++        case kX87M80SubR: {  // ST(1) = v - ST(1)
++            const int Dt = alloc_free_fpr(a1);
++            emit_fneg_f64(buf, Dst0, Dst0);
++            x87e_two_sum(buf, Rh, Rl, Dst0, Dvh, Dt);
++            emit_fadd_f64(buf, Rl, Rl, Dvl);
++            x87e_m80_finish(buf, Dst0, Rh, Rl, Dt);
++            free_fpr(a1, Dt);
++            break;
++        }
++        case kX87M80Mul:
++            x87e_two_prod(buf, Rh, Rl, Dst0, Dvh);
++            emit_fmadd_f64(buf, Rl, Dst0, Dvl, Rl);
++            x87e_m80_finish(buf, Dst0, Rh, Rl, Dvl);
++            break;
++        case kX87M80Div: {  // ST(1) = ST(1) / v, one Newton correction
++            const int Rq = alloc_free_fpr(a1);
++            emit_fdiv_f64(buf, Rq, Dst0, Dvh);
++            x87e_two_prod(buf, Rh, Rl, Rq, Dvh);
++            emit_fmadd_f64(buf, Rl, Rq, Dvl, Rl);
++            emit_fsub_f64(buf, Rh, Dst0, Rh);
++            emit_fsub_f64(buf, Rh, Rh, Rl);
++            emit_fdiv_f64(buf, Rh, Rh, Dvh);
++            x87e_m80_finish(buf, Dst0, Rq, Rh, Rl);
++            free_fpr(a1, Rq);
++            break;
++        }
++        case kX87M80DivR: {  // ST(1) = v / ST(1)
++            const int Rq = alloc_free_fpr(a1);
++            emit_fdiv_f64(buf, Rq, Dvh, Dst0);
++            x87e_two_prod(buf, Rh, Rl, Rq, Dst0);
++            emit_fsub_f64(buf, Rh, Dvh, Rh);
++            emit_fsub_f64(buf, Rh, Rh, Rl);
++            emit_fadd_f64(buf, Rh, Rh, Dvl);
++            emit_fdiv_f64(buf, Rh, Rh, Dst0);
++            x87e_m80_finish(buf, Dst0, Rq, Rh, Rl);
++            free_fpr(a1, Rq);
++            break;
++        }
++        // Hand back a half of the split instead of the result. A wrong
++        // exponent then shows up as a number that can be checked against the
++        // value computed on the host, rather than as a silent zero later on.
++        case kX87M80ProbeHi:
++            emit_fmov_f64(buf, Dst0, Dvh);
++            break;
++        case kX87M80ProbeLo:
++            emit_fmov_f64(buf, Dst0, Dvl);
++            break;
++        default:
++            assert(false && "x87e_m80_arith: unknown op");
++            break;
++    }
++    free_fpr(a1, Rl);
++    free_fpr(a1, Rh);
++    free_fpr(a1, Dvl);
++    free_fpr(a1, Dvh);
++}
++
++
++
++// Both operands exact: the same arithmetic as x87e_m80_apply, with a
++// double-double on the left as well. The result lands in Dah. Written out
++// rather than calling x87e_dd_mul6 / x87e_dd_add6, because those finish with
++// a renormalising quick_two_sum whose leading add turns -0.0 + 0.0 into +0.0
++// -- and a product that underflows to zero is exactly where the two halves
++// come out as opposite zeros, so the sign of the result was wrong on every
++// such operand. Division is not handled: it wants a second copy of the
++// divisor pair and there are not enough FPRs at a fusion site for that.
++void x87e_m80_apply_dd(TranslationResult& a1, AssemblerBuffer& buf, int Dah, int Dal, int Dvh,
++                       int Dvl, int op) {
++    const int Rh = alloc_free_fpr(a1);
++    const int Rl = alloc_free_fpr(a1);
++    switch (op) {
++        case kX87M80SubR:
++            emit_fneg_f64(buf, Dah, Dah);
++            emit_fneg_f64(buf, Dal, Dal);
++            goto add;
++        case kX87M80Sub:
++            emit_fneg_f64(buf, Dvh, Dvh);
++            emit_fneg_f64(buf, Dvl, Dvl);
++            [[fallthrough]];
++        case kX87M80Add:
++        add: {
++            const int Dt = alloc_free_fpr(a1);
++            x87e_two_sum(buf, Rh, Rl, Dah, Dvh, Dt);
++            emit_fadd_f64(buf, Dal, Dal, Dvl);
++            emit_fadd_f64(buf, Rl, Rl, Dal);
++            x87e_m80_finish(buf, Dah, Rh, Rl, Dt);
++            free_fpr(a1, Dt);
++            break;
++        }
++        case kX87M80Mul:
++            x87e_two_prod(buf, Rh, Rl, Dah, Dvh);
++            emit_fmadd_f64(buf, Rl, Dah, Dvl, Rl);
++            emit_fmadd_f64(buf, Rl, Dal, Dvh, Rl);
++            x87e_m80_finish(buf, Dah, Rh, Rl, Dvl);
++            break;
++        default:
++            assert(false && "x87e_m80_apply_dd: unsupported op");
++            break;
++    }
++    free_fpr(a1, Rl);
++    free_fpr(a1, Rh);
++}
++
++
+ }  // namespace TranslatorX87
 diff --git a/rosetta_core/src/X87IRLower.cpp b/rosetta_core/src/X87IRLower.cpp
 index 2b37a29..46e3e89 100644
 --- a/rosetta_core/src/X87IRLower.cpp
@@ -1993,7 +2578,7 @@ index c526c02..3089c8a 100644
              return 1;
          }
 diff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp
-index e105286..92df0d2 100644
+index e105286..b82f16b 100644
 --- a/rosetta_loader/src/sidecar.cpp
 +++ b/rosetta_loader/src/sidecar.cpp
 @@ -9,6 +9,7 @@
@@ -2004,7 +2589,7 @@ index e105286..92df0d2 100644
  #include <array>
  #include <atomic>
  #include <cstdarg>
-@@ -2380,6 +2381,108 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
+@@ -2380,6 +2381,149 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
      dumpBlockIfNew(parentTask, reinterpret_cast<uint64_t>(tr.ir_module_data), req.block,
                     localIR, req.num_instrs);
  
@@ -2044,22 +2629,63 @@ index e105286..92df0d2 100644
 +                // investigation the wrong way entirely.
 +                const bool can_be_m80 = strcmp(nm, "fld") == 0 || strcmp(nm, "fstp") == 0 ||
 +                                        strcmp(nm, "fbld") == 0 || strcmp(nm, "fbstp") == 0;
-+                for (int k = 0; can_be_m80 && k < 2; ++k) {
-+                    const auto kind = localIR[i].operands[k].kind;
++                // Slot 0 only. Unused operand slots are not cleared between
++                // instructions, so slot 1 usually still holds the previous
++                // instruction's operand -- FWAIT comes through carrying a
++                // verbatim copy of the FLD before it. Scanning both slots
++                // reported 517 80-bit loads per skirmish when the real number
++                // is 19, and sent the fusion after a shape the game does not
++                // have.
++                int m80_slot = -1;
++                if (can_be_m80) {
++                    const auto kind = localIR[i].operands[0].kind;
 +                    if ((kind == IROperandKind::MemRef || kind == IROperandKind::AbsMem) &&
-+                        localIR[i].operands[k].mem.size == IROperandSize::S80) {
++                        localIR[i].operands[0].mem.size == IROperandSize::S80) {
 +                        key += " [80-bit]";
-+                        break;
++                        m80_slot = 0;
 +                    }
 +                }
 +                tally[key]++;
++                // What consumes each 80-bit load. The fusion can only keep all
++                // 64 mantissa bits where it can see the consumer in the same
++                // block, so this is the list of shapes that have to be
++                // handled, and the ones that cannot be. Recorded right here,
++                // off the same detection that produced the count above: as a
++                // separate pass it reported nothing at all while that count
++                // said 516, and two passes that disagree are worse than none.
++                if (m80_slot >= 0 && strcmp(nm, "fld") == 0) {
++                    std::string shape = "m80 ->";
++                    for (uint64_t j = i + 1, taken = 0; j < req.num_instrs && taken < 2; ++j) {
++                        const uint16_t o2 = localIR[j].opcode();
++                        const char* n2 = (o2 < kOpcodeNames.size()) ? kOpcodeNames[o2] : nullptr;
++                        if (n2 == nullptr || strcmp(n2, "wait") == 0 || strcmp(n2, "nop") == 0) {
++                            continue;  // FWAIT translates to nothing; it is not the consumer
++                        }
++                        shape += " ";
++                        shape += n2;
++                        // The consumer's own operands decide whether a fusion
++                        // can reach it, so record them rather than the opcode
++                        // name alone.
++                        for (int k = 0; k < 2; ++k) {
++                            const auto& o = localIR[j].operands[k];
++                            if (o.kind == IROperandKind::Register) {
++                                shape += "/st" + std::to_string(o.reg.reg.index());
++                            } else if (o.kind == IROperandKind::MemRef ||
++                                       o.kind == IROperandKind::AbsMem) {
++                                shape += "/m" + std::to_string(static_cast<int>(o.mem.size));
++                            } else {
++                                shape += "/?" + std::to_string(static_cast<int>(o.kind));
++                            }
++                        }
++                        ++taken;
++                    }
++                    std::string ln = "[x87m80] " + shape + "\n";
++                    fputs(ln.c_str(), stdout);
++                    fflush(stdout);
++                }
 +            }
-+            // Dump the whole opcode sequence of any block that loads an 80-bit
-+            // value. The question is whether such a value is consumed and
-+            // stored inside the same block: if it is, the expensive path can be
-+            // confined to these blocks and every other block keeps the fast
-+            // one. If it escapes, the correction has to be global.
 +            {
++
 +                bool has80 = false;
 +                for (uint64_t i2 = 0; i2 < req.num_instrs && !has80; ++i2) {
 +                    const uint16_t op2 = localIR[i2].opcode();

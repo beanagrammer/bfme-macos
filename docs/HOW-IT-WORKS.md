@@ -344,26 +344,50 @@ left standing as a suggestion.
 
 ### What is still wrong
 
-The game still goes out of sync, reproduced locally, so the remaining
-divergence is real and not theoretical.
+The game still goes out of sync, reproduced locally. Three two-client runs
+pin down what causes it:
 
-**The constant loads.** `fldpi` and friends carry a 64-bit mantissa on x87.
-x87sidecar stores every x87 register as a double, deliberately -- `X87State.st`
-is `double[8]` with a comment saying the 80-bit format is dropped -- so the
-constant arrives eleven bits short and any arithmetic on it differs from real
-x87 on about a quarter of inputs. The game reaches two such sites, one of them
-the C runtime's `exp`/`pow`. Correcting it where the load fuses with its
-consumer does not work: that fusion is never reached in this build, and one of
-the two sites is a bare `fldpi` whose consumer is in a different block, which no
-in-block fix can reach. A real fix means the sidecar carrying the low half of
-each register alongside Rosetta's state.
+| client A | client B | gameplay before the match ended |
+| --- | --- | --- |
+| `X87_EXACT=1` | `X87_EXACT=1` | 13+ minutes, still running |
+| `X87_EXACT=1` | `X87_EXACT=0` | ~10 seconds |
+| `X87_EXACT=1` | `BFME_NO_X87=1` | ~23 seconds |
 
-**The residuals.** `fsin` and `fcos` at 0.01%, `fptan` at 0.03%. For lockstep
-that is still a desync, just a rarer one. Reading x87's own answer at full
-64-bit width (`fstpt` at `PC=64`) shows its sine sits up to 1.08 ulp from the
-truth where correct rounding would cap at 0.5, and binning that error by the
-reduced argument gives a mean indistinguishable from zero, so it is not a
-smooth function that could be corrected.
+Two clients computing the same bits stay in sync indefinitely. Two clients
+whose arithmetic differs drop within seconds. The middle row is the one that
+settles it: both of those run the JIT and are equally fast, so speed, the
+relay and the two-prefix harness are all ruled out. What is left is the
+arithmetic.
+
+**And the remaining divergence is four transcendentals, at 0.005%.** Over
+500,000 samples through the normal launcher: `fsin` 6, `fptan` 10,
+`fsincos` 7, `fcos` 1, everything else zero. That is not "nearly exact" --
+`fsin` is called on the order of a million times in ten seconds of play, so
+one in twenty thousand is dozens of divergences before the match is a minute
+old.
+
+**It is not a precision problem.** Computing each of those 24 inputs to 140
+decimal digits and rounding correctly to 53 bits: on **13 of them our answer
+is the correctly rounded one and Rosetta's is not**, and on 11 it is the
+other way round. Both implementations sit within one ulp of the truth and
+disagree about which side. Making our sine more accurate moves the 13 and
+leaves the 11; it cannot reach zero.
+
+The only way to zero is to compute what Rosetta computes, rather than what is
+correct. Rosetta's transcendentals are integer fixed-point with no floating
+point instructions at all, reducing with 128-bit pi chunks
+(`0x243F6A8885A308D3`, `0x921FB54442D18469`) built with MOVZ/MOVK -- a
+deterministic, self-contained routine. Mirroring it, or calling it, is the
+next approach. A scalar call avoids what broke `X87_STOCK_OPS`, which handed
+over whole blocks and lost the x87 register stack in the process.
+
+**Fixed since the last revision of this file:** the constant loads. `fldpi`
+and friends now carry their real 64-bit mantissa through the shadow, so
+`fldpi; fstpt` gives x87's `4000C90FDAA22168C235` instead of `...C000`, and
+arithmetic on the constants was already exact. Also 80-bit values used as
+arithmetic operands, which went from 25-59% divergent to zero -- though a
+corrected opcode census shows BFME never does that: every one of the 19
+`fld m80` blocks in a skirmish feeds a store or a comparison.
 
 ### How to test a change
 
@@ -375,3 +399,11 @@ lists the traps, of which the important one is to capture two frames a second
 and keep every file: the dialog appears and the match then falls back to a
 score screen that looks like an ordinary ending, so sparse sampling misses it
 and produces a confident wrong answer.
+
+`scratchpad/2p/watch4.sh` manages about five frames a second by resolving the
+window ids once and running nothing per frame; a watcher that called
+`winlist` and a python stats script per frame managed one frame every three
+seconds. Detect gameplay by brightness **above** a threshold, not below:
+gameplay is a sunlit map at mean ~85, the loading screen ~40 and the score
+screen ~28, and a test for a dark screen picks the score screen and starts
+capturing after the match has already ended.

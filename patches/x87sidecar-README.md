@@ -204,10 +204,20 @@ hits. The IR path is where these go.
 
 `X87State.st` is `double[8]`, deliberately: the comment says the 80-bit format
 is dropped, and the 8-byte stride is what makes scaled register-offset
-addressing possible. But BFME uses `long double`. One skirmish translates 516
-`fld` and 471 `fstp` sites with 80-bit operands, and `lotrbfme.exe` itself --
-not just the C runtime -- contains hundreds of `fld m80` and thousands of
-`fstp m80`.
+addressing possible. But BFME uses `long double`.
+
+**How much?** One skirmish translates **19** blocks containing `fld m80` and
+**14** containing `fstp m80`. An earlier figure of 516 and 471 in this file was
+wrong by a factor of 27, and wrong in a way worth knowing about: the IR does
+not clear unused operand slots between instructions, so `operands[1]` usually
+still holds the *previous* instruction's memory reference. An `FWAIT`, which
+has no operands at all, comes through carrying a verbatim copy of the `FLD`
+before it. Counting an 80-bit operand found in either slot turns every 32-bit
+load that happens to follow one into another 80-bit load.
+
+Read `operands[0]`. If a shape looks impossible for x86 -- the inflated census
+produced `fmul` with an 80-bit memory operand, which is not an instruction --
+that is the tell.
 
 ### Storage: fixed
 
@@ -238,12 +248,48 @@ Debugging that took sentinels, not reasoning: write a recognisable constant
 from the emitter and see whether it appears. Reading `0x3FF921FB54442D18` back
 out of the "shadow" is how the offset bug below was found.
 
-### Operands: not fixed
+### Operands: fixed, and not what BFME does
 
-An 80-bit value used directly as an arithmetic operand still differs, because
-x87 multiplies with all 64 bits and the JIT uses 53. Measured at 24-33%
-depending on the operation. Storage was fixable without touching arithmetic;
-this is not, and the measurement in the next section is why.
+An 80-bit value used directly as an arithmetic operand differed on 25-59% of
+inputs, because x87 multiplies with all 64 mantissa bits and the register file
+holds 53.
+
+Where the load and the op that consumes it sit in the same block, the pair is
+now emitted as one unit, so the value never enters the register file: it is
+split into an exact double-double, the arithmetic runs at about 106 bits, and
+the result is rounded once. Both shapes are handled --
+
+    fld m80 ; <op>p st(1)                net zero, ST(0) <op>= v
+    fld m80 ; fld m80 ; <op>p st(1)      net one push, ST(0) = a <op> b
+
+-- with `FWAIT` skipped between them, since it translates to nothing.
+
+Over the exponents where a double can hold the value at all (E in
+[15361, 17406]; outside that the register file cannot represent the operand
+whatever the JIT does), all six popping forms go to **zero** differing rows.
+Four things had to be right and each was wrong first:
+
+* **The low half's scale needs the exponent split in half.** As a single
+  constant its field is E - 15423, which goes non-positive below 1e-289 where
+  the constant would have to be denormal and instead encodes as something
+  else. Offsetting by a fixed 64 to clear the bottom makes the top overflow:
+  the residual times 2^1023 comes back as infinity for operands near 1e308.
+* **A correction of zero must not be added.** `-0.0 + 0.0` is `+0.0`, so zero
+  times a negative operand came back with the wrong sign of zero -- 135 of the
+  138 remaining failures in one run were nothing but that sign bit.
+* **When the product overflows, the test is on the base, not the correction.**
+  `two_prod`'s FMA subtracts the infinity from the exact finite product and
+  leaves the correction at the *opposite infinity*, so the sum is NaN while an
+  unordered test on the correction passes. `base - base` is the finiteness
+  test.
+* **Slot 0 only**, for the reason at the top of this section.
+
+**But BFME does not do this.** With the census corrected, every one of the 19
+80-bit loads in a skirmish is consumed by a store (`fstp m80`, `m64` or `m32`)
+or by a comparison (`fxch; fucomi`), or escapes the block. Not one feeds
+arithmetic. The fusion is exact and costs nothing where it does not fire, so
+it stays -- but the desync is not here, and the storage fix above is the part
+that mattered.
 
 ## Reproducing a desync locally
 
@@ -276,6 +322,20 @@ No `CLIENT_DESYNC_*.txt` is written for this, so a file-based check is not
 enough on its own.
 
 ## Installing a rebuilt sidecar
+
+**Install it where the launcher looks.** `bfme-config.sh` resolves
+`$BFME_WINE_ROOT/x87sidecar/x87sidecar` first and only falls back to
+`tools/x87sidecar/x87sidecar` if that is missing. On a normal install the Wine
+root is `~/Library/Application Support/bfme-macos/wine`, so the target is
+
+    ~/Library/Application\ Support/bfme-macos/wine/x87sidecar/x87sidecar
+
+Copying to `tools/` changes nothing and the game keeps running whatever was
+there before -- four skirmish measurements in a row came back identical and
+read as "the change had no effect" when the change simply was not loaded.
+`BFME_SIDECAR=<path>` overrides both and is the right way to try a build with
+`bfme run`, but the skirmish scripts do not set it. Check with
+`pgrep -fl x87sidecar` after a launch.
 
 Delete the old one before copying, do not overwrite in place. Overwriting a
 binary that is currently mapped invalidates its code signature, and every
