@@ -342,7 +342,23 @@ dialog appears and the match then falls back to a score screen that looks like
 an ordinary end of game. Sampling every 30 seconds into one overwritten file
 misses it completely and produces a confident, wrong conclusion that the match
 merely timed out. Two frames a second into numbered files, reviewed as a
-contact sheet, catches it.
+contact sheet, catches it. `2p/watch4.sh` manages about five a second by
+resolving the window ids once and running nothing per frame.
+
+**The dialog is dark, not bright.** It dims the battlefield behind a mostly
+black box, taking the frame mean from about 58 down to 24. A detector looking
+for a bright box reports "0 frames above the median" on a capture that
+contains the dialog in fifty consecutive frames, which reads exactly like a
+clean run. Flag movement in either direction. `docs/evidence/` has the dialog
+and the contact sheet it was found in.
+
+**Start capturing before the match does.** Gameplay is the bright state
+(mean ~85 on a sunlit map, ~58 on a dark one) against ~40 for the loading
+screen, so a detector that waits for a *dark* screen fires on the score
+screen and begins recording after the match has already ended. Simplest is to
+capture continuously from the PLAY GAME click and find the match afterwards:
+the pure-Rosetta client needs eight minutes to load, so the window is long
+and easy to miss by arming too late.
 
 No `CLIENT_DESYNC_*.txt` is written for this, so a file-based check is not
 enough on its own.
