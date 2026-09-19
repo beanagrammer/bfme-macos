@@ -13,10 +13,10 @@ index 1f0d6f1..52dc37a 100644
                                        // per-op emitters for isolated (run==1) fld/fst/fstp
      uint8_t enable_fma_contract;      // X87_ENABLE_FMA_CONTRACT   fold fmul+fadd/fsub into one
 diff --git a/rosetta_core/include/rosetta_core/TranscendentalHelper.h b/rosetta_core/include/rosetta_core/TranscendentalHelper.h
-index 9db4c5e..4b41bec 100644
+index 9db4c5e..867433a 100644
 --- a/rosetta_core/include/rosetta_core/TranscendentalHelper.h
 +++ b/rosetta_core/include/rosetta_core/TranscendentalHelper.h
-@@ -100,6 +100,77 @@ struct alignas(8) TranscendentalConstants {
+@@ -100,9 +100,95 @@ struct alignas(8) TranscendentalConstants {
      double tan_half_pi_lo;   // 0x1.1a62633145c07p-54 = π/2 (low residue)
      double tan_shift;        // 0x1.8p52  (round-to-nearest shift trick)
      double tan_poly[9];      // poly[0..8] from optimized-routines tan.c
@@ -91,9 +91,51 @@ index 9db4c5e..4b41bec 100644
 +    double exp2_ser[24];  // (ln2)^(n+1)/(n+1)!, 12 double-double terms
 +    double x87e_c8;       // 8.0
 +    double x87e_c1_8;     // 0.125
++
++    // X87_EXACT 80-bit shadow: address of a writable guest page laid out as
++    //   +0    double[8]  tag   the double each saved value narrowed to
++    //   +64   uint64[8]  mant  the original 64-bit mantissa
++    //   +128  uint64[8]  se    the original sign+exponent word
++    //
++    // It cannot live in this struct: the constants share a page with the
++    // handler and so must stay read-execute, and stores into them are dropped
++    // without faulting. Zero when the loader could not allocate one, in which
++    // case the emitters leave the shadow alone entirely.
++    uint64_t x87e_shadow;
  };
  
  void set_transcendental_constants_addr(uint64_t addr);
+ uint64_t get_transcendental_constants_addr();
+ 
++// Address of the writable 80-bit shadow page, or 0 if there is none.
++void set_x87_shadow_addr(uint64_t addr);
++uint64_t get_x87_shadow_addr();
++
+ }  // namespace rosetta_core
+diff --git a/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp b/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
+index 30c3c70..ac5919b 100644
+--- a/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
++++ b/rosetta_core/include/rosetta_core/TranslatorX87Transcendental.hpp
+@@ -83,6 +83,19 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
+ // Both share three helpers internally (emit_trig_range_reduce,
+ // emit_sin_poly_estrin, emit_apply_qn_sign) — see the .cpp.  Return the
+ // pool FPR holding the result (caller stores + frees).
++// True when X87_EXACT=1 asked for results that match real x87.
++bool x87e_exact_enabled();
++
++// Address of the writable 80-bit shadow page, 0 when there is none.
++uint64_t x87e_shadow_addr();
++
++// X87_EXACT: keep the original bytes of an 80-bit load and put them back on an
++// 80-bit store, so a long double survives a register round trip. The register
++// file is double[8] and cannot hold the value itself.
++void x87e_save_f80(TranslationResult& a1, AssemblerBuffer& buf, int Dmant, int Dse, int Dval,
++                   int Wkey);
++void x87e_restore_f80(TranslationResult& a1, AssemblerBuffer& buf, int Xaddr, int Dval, int Wkey);
++
+ int emit_inline_fsin(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
+                      int Wd_tmp);
+ 
 diff --git a/rosetta_core/src/ConfigEnv.cpp b/rosetta_core/src/ConfigEnv.cpp
 index 2819eed..23110d5 100644
 --- a/rosetta_core/src/ConfigEnv.cpp
@@ -106,8 +148,112 @@ index 2819eed..23110d5 100644
      cfg.disable_x87_single_fast = env_truthy("X87_DISABLE_SINGLE_FAST") ? 1 : 0;
      cfg.enable_fma_contract = env_truthy("X87_ENABLE_FMA_CONTRACT") ? 1 : 0;
      cfg.enable_fma_reduce = env_default_on("X87_ENABLE_FMA_REDUCE");
+diff --git a/rosetta_core/src/TranscendentalHelper.cpp b/rosetta_core/src/TranscendentalHelper.cpp
+index 7d02a5d..0ff8a56 100644
+--- a/rosetta_core/src/TranscendentalHelper.cpp
++++ b/rosetta_core/src/TranscendentalHelper.cpp
+@@ -6,7 +6,8 @@ namespace rosetta_core {
+ 
+ namespace {
+ uint64_t g_constants_addr = 0;
+-}
++uint64_t g_x87_shadow_addr = 0;
++}  // namespace
+ 
+ void set_transcendental_constants_addr(uint64_t addr) {
+     g_constants_addr = addr;
+@@ -16,4 +17,12 @@ uint64_t get_transcendental_constants_addr() {
+     return g_constants_addr;
+ }
+ 
++void set_x87_shadow_addr(uint64_t addr) {
++    g_x87_shadow_addr = addr;
++}
++
++uint64_t get_x87_shadow_addr() {
++    return g_x87_shadow_addr;
++}
++
+ }  // namespace rosetta_core
+diff --git a/rosetta_core/src/TranslatorX87.cpp b/rosetta_core/src/TranslatorX87.cpp
+index d4e1b3b..d1625a0 100644
+--- a/rosetta_core/src/TranslatorX87.cpp
++++ b/rosetta_core/src/TranslatorX87.cpp
+@@ -251,6 +251,22 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
+                          /*imm12=*/4, Xaddr, Wexp);
+         free_gpr(*a1, Xaddr);
+ 
++        // X87_EXACT: the conversion below destroys the original bytes and the
++        // register file cannot hold them. Stash them in FPRs, a separate pool:
++        // holding the source address instead starves the conversion, which the
++        // comment above is about, and an SP frame trips Rosetta's "arm runtime
++        // stack is in use" check when a signal lands mid-sequence.
++        const bool save80 = x87e_exact_enabled() && x87e_shadow_addr() != 0 &&
++                            __builtin_popcount(a1->free_fpr_mask) >= 3;
++        int Dsave_mant = -1;
++        int Dsave_se = -1;
++        if (save80) {
++            Dsave_mant = alloc_free_fpr(*a1);
++            Dsave_se = alloc_free_fpr(*a1);
++            emit_fmov_x_to_d(buf, Dsave_mant, Xmant);
++            emit_fmov_x_to_d(buf, Dsave_se, Wexp);
++        }
++
+         const int Xsign = alloc_free_gpr(*a1);
+         const int Wd_aux = alloc_free_gpr(*a1);
+ 
+@@ -265,6 +281,25 @@ auto translate_fld(TranslationResult* a1, IRInstr* a2) -> void {
+         free_gpr(*a1, Xmant);
+ 
+         emit_store_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dd_val, Xst_base);
++
++        if (save80) {
++            // One GPR for the index and one for the shadow base.
++            if (__builtin_popcount(a1->free_gpr_mask & kGprScratchMask) >= 2) {
++                const int Wkey = alloc_free_gpr(*a1);
++                emit_phys_index(buf, Wd_top, resolve_depth(*a1, 0), Wkey);
++                x87e_save_f80(*a1, buf, Dsave_mant, Dsave_se, Dd_val, Wkey);
++                free_gpr(*a1, Wkey);
++            } else {
++                static int n = 0;
++                if (++n <= 5) {
++                    fprintf(stderr, "[x87exact] fld m80: only %d GPRs, 80-bit value not saved\n",
++                            __builtin_popcount(a1->free_gpr_mask & kGprScratchMask));
++                    fflush(stderr);
++                }
++            }
++            free_fpr(*a1, Dsave_se);
++            free_fpr(*a1, Dsave_mant);
++        }
+     } else {
+         // FLD m64fp — DD /0
+         //
+@@ -1352,11 +1387,21 @@ auto translate_fst(TranslationResult* a1, IRInstr* a2) -> void {
+         const int Wexp = alloc_free_gpr(*a1);   // exponent → f80 exponent word
+ 
+         emit_f64_to_f80(buf, Xaddr, Dd_src, Xbits, Wexp, Wd_tmp);
+-        free_fpr(*a1, Dd_src);
+ 
+-        free_gpr(*a1, Xaddr);
++        // X87_EXACT: that conversion widened a double, so the low eleven bits
++        // it wrote are zeros. If the register still holds exactly what an
++        // earlier 80-bit load put there, put the original bytes back.
+         free_gpr(*a1, Wexp);
+         free_gpr(*a1, Xbits);
++        if (x87e_exact_enabled() && x87e_shadow_addr() != 0 &&
++            __builtin_popcount(a1->free_gpr_mask & kGprScratchMask) >= 3) {
++            const int Wkey = alloc_free_gpr(*a1);
++            emit_phys_index(buf, Wd_top, resolve_depth(*a1, 0), Wkey);
++            x87e_restore_f80(*a1, buf, Xaddr, Dd_src, Wkey);
++            free_gpr(*a1, Wkey);
++        }
++        free_fpr(*a1, Dd_src);
++        free_gpr(*a1, Xaddr);
+ 
+         // Pop (always true for m80fp — there is no non-popping FST m80fp)
+         if (is_fstp) {
 diff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp
-index 1461ac9..fe5477a 100644
+index 1461ac9..ab032ba 100644
 --- a/rosetta_core/src/TranslatorX87Transcendental.cpp
 +++ b/rosetta_core/src/TranslatorX87Transcendental.cpp
 @@ -3,11 +3,14 @@
@@ -125,7 +271,7 @@ index 1461ac9..fe5477a 100644
  #include "rosetta_core/TranscendentalHelper.h"
  #include "rosetta_core/TranslationResult.h"
  #include "rosetta_core/TranslatorHelpers.hpp"
-@@ -73,6 +76,36 @@ struct ConstOff {
+@@ -73,6 +76,37 @@ struct ConstOff {
      static constexpr int TanHalfPiLo = 529;
      static constexpr int TanShift = 530;
      static constexpr int TanPoly0 = 531;  // poly[0..8] contiguous → P(i) = 531 + i
@@ -159,10 +305,11 @@ index 1461ac9..fe5477a 100644
 +    static constexpr int Exp2Ser0 = 1006;  // 12 (hi,lo) pairs -> S(i) = 1006 + 2*i
 +    static constexpr int X87eC8 = 1030;
 +    static constexpr int X87eC1_8 = 1031;
++    static constexpr int X87eShadow = 1032;
  };
  
  static_assert(offsetof(rosetta_core::TranscendentalConstants, inv_pi) ==
-@@ -297,8 +330,612 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
+@@ -297,8 +331,613 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
  // here clobbered guest xmm0 and corrupted any loop accumulating across
  // the op.  Peak concurrent pool FPRs: 4 during reduction (Dx,Dn,Dr,Dtmp),
  // 7 during the polynomial (Dr,Dy + 5) — matches peak_live_fprs().
@@ -405,6 +552,7 @@ index 1461ac9..fe5477a 100644
 +X87E_PIN(ConstOff::Exp2Ser0, exp2_ser);
 +X87E_PIN(ConstOff::X87eC8, x87e_c8);
 +X87E_PIN(ConstOff::X87eC1_8, x87e_c1_8);
++X87E_PIN(ConstOff::X87eShadow, x87e_shadow);
 +#undef X87E_PIN
 +
 +// (Dah,Dal) *= (Dbh,Dbl), in place. Dbh/Dbl are clobbered. Six FPRs, all
@@ -775,7 +923,120 @@ index 1461ac9..fe5477a 100644
      // 1. Range reduction → Dr, Xqn.  Last read of Dx.
      const int Dn = alloc_free_fpr(a1);
      const int Xqn = alloc_free_gpr(a1);
-@@ -410,6 +1047,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
+@@ -374,6 +1013,112 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
+     free_gpr(a1, Wd_sw);
+ }
+ 
++bool x87e_exact_enabled() { return x87_exact_on(); }
++
++uint64_t x87e_shadow_addr() { return rosetta_core::get_x87_shadow_addr(); }
++
++// ── X87_EXACT: keeping 80-bit values whole ─────────────────────────────────
++//
++// The register file is double[8]; a register loaded from an 80-bit memory
++// operand has 64 mantissa bits and loses eleven of them. BFME uses long double
++// in its own code, so a load/store round trip differs from real x87 on 99.92%
++// of values.
++//
++// The original bytes go in a side table tagged with the double they narrowed
++// to. A store uses them only while the register still holds that exact double,
++// which means nothing has overwritten it since the load. At a 53-bit precision
++// control every arithmetic result has 53 bits, so a mismatched tag correctly
++// reads as "no saved value" and arithmetic never has to clear anything, which
++// is what keeps this off the hot path.
++//
++// Both halves store and load through FPRs wherever possible: the fld and fstp
++// sites that matter leave only two or three scratch GPRs free, and an earlier
++// version that shuttled the bytes through integer registers simply never
++// emitted.
++//
++// What this does NOT cover: a value loaded at 80 bits and then used as an
++// arithmetic operand. x87 multiplies with all 64 bits; the JIT still uses 53.
++
++void x87e_save_f80(TranslationResult& a1, AssemblerBuffer& buf, int Dmant, int Dse, int Dval,
++                   int Wkey) {
++    const uint64_t shadow = rosetta_core::get_x87_shadow_addr();
++    if (!x87_exact_on() || shadow == 0) {
++        return;
++    }
++    if (__builtin_popcount(a1.free_gpr_mask & kGprScratchMask) < 1) {
++        static int n = 0;
++        if (++n <= 5) {
++            fprintf(stderr, "[x87exact] fld m80: no GPR for the shadow base (#%d)\n", n);
++            fflush(stderr);
++        }
++        return;
++    }
++    const int Xsh = alloc_free_gpr(a1);
++    emit_movz_movk_abs64(buf, Xsh, shadow);
++    emit_add_imm(buf, 1, 0, 0, 0, 64, Xsh, Xsh);   // mant array
++    emit_fstr_reg(buf, 3, Dmant, Xsh, Wkey, /*LSL #3*/ 1);
++    emit_add_imm(buf, 1, 0, 0, 0, 64, Xsh, Xsh);   // se array
++    emit_fstr_reg(buf, 3, Dse, Xsh, Wkey, 1);
++    // The tag goes last: until it is written the slot claims nothing.
++    emit_movz_movk_abs64(buf, Xsh, shadow);
++    emit_fstr_reg(buf, 3, Dval, Xsh, Wkey, 1);
++    free_gpr(a1, Xsh);
++}
++
++void x87e_restore_f80(TranslationResult& a1, AssemblerBuffer& buf, int Xaddr, int Dval, int Wkey) {
++    const uint64_t shadow = rosetta_core::get_x87_shadow_addr();
++    if (!x87_exact_on() || shadow == 0) {
++        return;
++    }
++    if (__builtin_popcount(a1.free_gpr_mask & kGprScratchMask) < 2 ||
++        __builtin_popcount(a1.free_fpr_mask) < 4) {
++        static int n = 0;
++        if (++n <= 5) {
++            fprintf(stderr, "[x87exact] fstp m80: %d GPRs %d FPRs, 80-bit value truncated (#%d)\n",
++                    __builtin_popcount(a1.free_gpr_mask & kGprScratchMask),
++                    __builtin_popcount(a1.free_fpr_mask), n);
++            fflush(stderr);
++        }
++        return;
++    }
++    const int Xa = alloc_free_gpr(a1);
++    const int Xnzcv = alloc_free_gpr(a1);
++    const int Dtag = alloc_free_fpr(a1);
++    const int Dm = alloc_free_fpr(a1);
++    const int Ds = alloc_free_fpr(a1);
++    const int Dc = alloc_free_fpr(a1);
++
++    emit_movz_movk_abs64(buf, Xa, shadow);
++    emit_fldr_reg(buf, 3, Dtag, Xa, Wkey, /*LSL #3*/ 1);
++    emit_add_imm(buf, 1, 0, 0, 0, 64, Xa, Xa);
++    emit_fldr_reg(buf, 3, Dm, Xa, Wkey, 1);
++    emit_add_imm(buf, 1, 0, 0, 0, 64, Xa, Xa);
++    emit_fldr_reg(buf, 3, Ds, Xa, Wkey, 1);
++
++    // Guest EFLAGS can be live in NZCV across an x87 op.
++    emit_mrs_nzcv(buf, Xnzcv);
++    emit_fcmp_f64(buf, Dval, Dtag);
++
++    // Keep what the f64->f80 conversion wrote unless the register still holds
++    // exactly the double that the 80-bit load produced.
++    emit_fldr_imm(buf, 3, Dc, Xaddr, 0);
++    emit_fcsel_f64(buf, Dm, Dm, Dc, /*cond=EQ*/ 0);
++    emit_fstr_imm(buf, 3, Dm, Xaddr, 0);
++    emit_ldr_str_imm(buf, /*size=*/1, /*is_fp=*/0, /*opc=LDR*/ 1, /*imm12=*/4, Xaddr, Xa);
++    emit_fmov_x_to_d(buf, Dc, Xa);
++    emit_fcsel_f64(buf, Ds, Ds, Dc, 0);
++    emit_fmov_d_to_x(buf, Xa, Ds);
++    emit_ldr_str_imm(buf, 1, 0, /*opc=STR*/ 0, 4, Xaddr, Xa);
++    emit_msr_nzcv(buf, Xnzcv);
++
++    free_fpr(a1, Dc);
++    free_fpr(a1, Ds);
++    free_fpr(a1, Dm);
++    free_fpr(a1, Dtag);
++    free_gpr(a1, Xnzcv);
++    free_gpr(a1, Xa);
++}
++
+ int emit_inline_fsin(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
+                      int Wd_tmp) {
+     const int Dres = emit_inline_sin_or_cos(a1, buf, Xbase, Wd_top, Wd_tmp, TrigReduceMode::Sin);
+@@ -410,6 +1155,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
  // Returns the pool FPR holding 2^x - 1 (caller stores + frees it).  All
  // working registers come from the scratch pools; internal FPR pressure
  // peaks at 6 (step 10: Dx, Dp_a, Dscale, Dscalem1_a, Dscalem1_b, Dabs).
@@ -892,7 +1153,7 @@ index 1461ac9..fe5477a 100644
  int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                        int Wd_tmp) {
      const int Xst_base = x87_get_st_base(a1);
-@@ -425,6 +1172,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -425,6 +1280,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
      assert(consts_addr != 0 && "transcendental constants not installed");
      emit_movz_movk_abs64(buf, Xconst, consts_addr);
  
@@ -915,7 +1176,7 @@ index 1461ac9..fe5477a 100644
      // 3. Range reduction via shift trick: z = x + shift; n = z - shift; u = bits(z); r = x - n
      const int Dz_then_n = alloc_free_fpr(a1);
      const int Dshift = alloc_free_fpr(a1);
-@@ -821,6 +1584,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -821,6 +1692,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
  // polynomial peak).  Caller keeps ownership of Xconst.
  int emit_inline_fpatan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in, int Dx_in,
                              int Xconst) {
@@ -935,7 +1196,7 @@ index 1461ac9..fe5477a 100644
      // 1. sign_xy = (bits(x) ^ bits(y)) & 0x8000000000000000
      const int Xsign_xy = alloc_free_gpr(a1);
      {
-@@ -1005,7 +1781,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1005,7 +1889,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
  // ownership (frees it after its last read in step 4, before the step-6
  // peak-pressure window).  Caller keeps ownership of Xconst.  Does NOT
  // clear C0..C3; the wrapper does.
@@ -1137,7 +1398,7 @@ index 1461ac9..fe5477a 100644
      // 1. q = round(x · 2/π) via FMA shift trick
      const int Dq = alloc_free_fpr(a1);
      {
-@@ -1255,6 +2225,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1255,6 +2333,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
      return Dq;
  }
  
@@ -1336,7 +1597,7 @@ index 1461ac9..fe5477a 100644
  int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                          int Wd_tmp) {
      // x86 fyl2xp1: ST(1) := ST(1) * log2(ST(0) + 1); pop.  x87 spec
-@@ -1287,6 +2449,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
+@@ -1287,6 +2557,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
      const int Dy = alloc_free_fpr(a1);
      emit_load_st(buf, Xbase, Wd_top, depth_st1, Wd_tmp, Dy, Xst_base);
  
@@ -1585,10 +1846,10 @@ index 2b37a29..46e3e89 100644
              }
  
 diff --git a/rosetta_loader/src/main.cpp b/rosetta_loader/src/main.cpp
-index c526c02..76fae67 100644
+index c526c02..3089c8a 100644
 --- a/rosetta_loader/src/main.cpp
 +++ b/rosetta_loader/src/main.cpp
-@@ -1990,6 +1990,63 @@ int main(int argc, char* argv[]) try {
+@@ -1990,6 +1990,64 @@ int main(int argc, char* argv[]) try {
                      0x1.289f22964a03cp-11,
                      0x1.4e4fd14147622p-12,
                  },
@@ -1649,9 +1910,53 @@ index c526c02..76fae67 100644
 +            .exp2_ser = {0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56, 0x1.ebfbdff82c58fp-3, -0x1.5e43a53e44da3p-57, 0x1.c6b08d704a0c0p-5, -0x1.d331627513351p-59, 0x1.3b2ab6fba4e77p-7, 0x1.4e65df05a9f75p-62, 0x1.5d87fe78a6731p-10, 0x1.0717f69a514bfp-66, 0x1.430912f86c787p-13, 0x1.bd2c2a261ac8dp-67, 0x1.ffcbfc588b0c7p-17, -0x1.e53ab8cde09c6p-71, 0x1.62c0223a5c824p-20, -0x1.3800cfc92c41ep-79, 0x1.b5253d395e7c4p-24, -0x1.2dac78d2d8038p-79, 0x1.e4cf5158b8ecap-28, -0x1.204bc4d5a312dp-85, 0x1.e8cac7351bb25p-32, -0x1.f8543350dc6f6p-87, 0x1.c3bd650fc2986p-36, -0x1.d4a9781e85d12p-92},
 +            .x87e_c8 = 0x1p+3,
 +            .x87e_c1_8 = 0x1p-3,
++            .x87e_shadow = 0,  // filled in below
          };
          const uint64_t constsAddr =
              (padStartAddr + blobs.handler.size() + 0x7) & ~static_cast<uint64_t>(0x7);
+@@ -2001,12 +2059,41 @@ int main(int argc, char* argv[]) try {
+                     sizeof(kTransConstants), padStartAddr + padBytes - constsAddr, constsAddr);
+             return 1;
+         }
++        // X87_EXACT 80-bit shadow: a writable page in the guest. It cannot sit
++        // inside the constants, which share a page with OUR_HANDLER and must
++        // stay read-execute; stores into them are dropped without faulting.
++        rosetta_core::TranscendentalConstants transConstants = kTransConstants;
++        {
++            mach_vm_address_t shadow = 0;
++            kern_return_t kr =
++                mach_vm_allocate(dbg.taskPort(), &shadow, 0x1000, VM_FLAGS_ANYWHERE);
++            if (kr != KERN_SUCCESS) {
++                fprintf(stdout,
++                        "M2: could not allocate the 80-bit shadow page (0x%x %s); long double "
++                        "values will lose their low bits\n",
++                        kr, mach_error_string(kr));
++            } else {
++                // Tags start as NaN, which never equals a register value, so
++                // every slot begins claiming nothing.
++                uint64_t init[24] = {};
++                for (int i = 0; i < 8; ++i) {
++                    init[i] = 0x7FF8000000000000ULL;
++                }
++                if (!dbg.writeMemory(shadow, init, sizeof(init)) ||
++                    !dbg.adjustMemoryProtection(shadow, VM_PROT_READ | VM_PROT_WRITE, 0x1000)) {
++                    fprintf(stdout, "M2: could not initialise the 80-bit shadow page\n");
++                } else {
++                    transConstants.x87e_shadow = shadow;
++                    rosetta_core::set_x87_shadow_addr(shadow);
++                }
++            }
++        }
+         if (!dbg.adjustMemoryProtection(constsAddr, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                                         sizeof(kTransConstants))) {
+             fprintf(stdout, "M2: failed to make constants padding writable\n");
+             return 1;
+         }
+-        if (!dbg.writeMemory(constsAddr, &kTransConstants, sizeof(kTransConstants))) {
++        if (!dbg.writeMemory(constsAddr, &transConstants, sizeof(transConstants))) {
+             fprintf(stdout, "M2: failed to write transcendental constants\n");
+             return 1;
+         }
 diff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp
 index e105286..dfb0b72 100644
 --- a/rosetta_loader/src/sidecar.cpp
