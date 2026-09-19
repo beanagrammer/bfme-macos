@@ -137,7 +137,37 @@ x87 stack. Results over 5000 cases each:
 
 So the arithmetic base is sound for anything this game does. Every divergence
 needs either an intermediate outside the double exponent range or a denormal
-result. `fldpi` agrees exactly as well.
+result.
+
+## The constant loads, which are NOT sound
+
+`fldpi` stored straight to a double agrees exactly, which is the answer you get
+if you only ask that question. It is the wrong question.
+
+Real `fldpi` loads pi with a **64-bit** mantissa. At `PC=53` only arithmetic
+*results* are rounded to 53 bits; a loaded constant keeps all 64. The sidecar
+stores every x87 register as a double, so it multiplies by a pi that is 11 bits
+short, and rounding the product to 53 bits does not hide it:
+
+| pattern | disagrees with real x87 |
+| --- | --- |
+| `fldpi; fmul; fstp` | **25.2%** |
+| `fldpi; fdiv; fstp` | **25.4%** |
+| `fldln2; fmul; fstp` | **21.7%** |
+
+All of them by exactly 1 ulp, at game-plausible magnitudes. That is the same
+order as the transcendentals, BFME reaches an `fldpi` site, and the C runtime's
+`log` and `pow` reach `fldln2` and `fldl2e`. `bfme doctor` shows it as the
+80-bit pi ending `C000` where x87's ends `C235`.
+
+This is not fixable where the constant is materialised: the destination is 64
+bits wide and the value needs 64 bits of mantissa plus an exponent. It needs
+the constant fused with whatever consumes it, so that `x * pi53` becomes a
+double-double `x * pi64` rounded once to 53. The fusion layer already
+classifies these as `kFldConst64` with the constant's bits, and already fuses
+`try_fuse_fld_arith_fstp` and `try_fuse_fld_arith_arithp` -- but there is also
+an unfused materialise-then-operate path, and fixing only the fused ones would
+make results depend on whether fusion happened to fire.
 
 ## `f2xm1` and the stock handoff
 
