@@ -178,48 +178,76 @@ So the arithmetic base is sound for anything this game does. Every divergence
 needs either an intermediate outside the double exponent range or a denormal
 result.
 
-## The constant loads, which are NOT sound
+## The constant loads, now fixed
 
-`fldpi` stored straight to a double agrees exactly, which is the answer you get
-if you only ask that question. It is the wrong question.
+`FLDPI` and friends load a 64-bit mantissa. The sidecar stores every register
+as a double, so eleven bits were gone before anything read the register, and
+multiplying by pi disagreed with real x87 on a quarter of inputs.
 
-Real `fldpi` loads pi with a **64-bit** mantissa. At `PC=53` only arithmetic
-*results* are rounded to 53 bits; a loaded constant keeps all 64. The sidecar
-stores every x87 register as a double, so it multiplies by a pi that is 11 bits
-short, and rounding the product to 53 bits does not hide it:
+Fixed in the X87 IR lowering, where the constant node feeds the arithmetic node
+directly and the full bit pattern is still visible. `FAdd`, `FSub`, `FMul` and
+`FDiv` form the exact result against the whole 64-bit constant and round once.
+Both operand orders are covered; the game loads the value first and the
+constant second, which is a different path from the obvious one.
 
-| pattern | disagrees with real x87 |
+Correcting this in `try_fuse_fld_arithp` does nothing -- that fusion never sees
+a constant load in this build, confirmed by instrumenting it and getting zero
+hits. The IR path is where these go.
+
+## The 80-bit values, which are not fixable this way
+
+This is the remaining cause of the desync, and it is architectural.
+
+`X87State.st` is `double[8]`, deliberately: the comment says the 80-bit format
+is dropped, and the 8-byte stride is what makes scaled register-offset
+addressing possible. But BFME uses `long double`. One skirmish translates 516
+`fld` and 471 `fstp` sites with 80-bit operands, and `lotrbfme.exe` itself --
+not just the C runtime -- contains hundreds of `fld m80` and thousands of
+`fstp m80`.
+
+`x87f80.exe` measures the cost. A round trip loses the low eleven bits:
+
+    input   AD5DB60B4C5D45D4
+    JIT     AD5DB60B4C5D4800
+    Rosetta AD5DB60B4C5D45D4
+
+99.92% of round trips differ, and 32% of 80-bit multiplies. Nothing else comes
+close: every transcendental is exact bar a 1e-4 residual, and every arithmetic
+form including the constants is at zero. A 1e-4 rate cannot desync a match in
+fourteen seconds; this can.
+
+### Why it cannot be fixed cheaply, with numbers
+
+The fix is a parallel low half for all eight registers. That touches 66 store
+sites and 98 load sites, and every arithmetic operation has to handle a
+non-zero low half on its inputs.
+
+Measured with a scaffold that added three instructions to each arithmetic op in
+the IR lowering:
+
+| | skirmish load |
 | --- | --- |
-| `fldpi; fmul; fstp` | **25.2%** |
-| `fldpi; fdiv; fstp` | **25.4%** |
-| `fldln2; fmul; fstp` | **21.7%** |
+| baseline | 19.00 s |
+| +3 instructions per arithmetic op | 21.42 s |
 
-All of them by exactly 1 ulp, at game-plausible magnitudes. That is the same
-order as the transcendentals, BFME reaches an `fldpi` site, and the C runtime's
-`log` and `pow` reach `fldln2` and `fldl2e`. `bfme doctor` shows it as the
-80-bit pi ending `C000` where x87's ends `C235`.
+So roughly 0.8 s of load per instruction added to the hot arithmetic path,
+against about 1 s of headroom under the 20 s target. A correct implementation
+needs at least a check plus a correction path, so **bit-exactness and a
+sub-20-second load are in direct conflict on this design**.
 
-This is not fixable where the constant is materialised: the destination is 64
-bits wide and the value needs 64 bits of mantissa plus an exponent. It needs
-the constant fused with whatever consumes it, so that `x * pi53` becomes a
-double-double `x * pi64` rounded once to 53. The fusion layer already
-classifies these as `kFldConst64` with the constant's bits, and already fuses
-`try_fuse_fld_arith_fstp` and `try_fuse_fld_arith_arithp` -- but there is also
-an unfused materialise-then-operate path, and fixing only the fused ones would
-make results depend on whether fusion happened to fire.
+Nor can it be narrowed cheaply. Of 40 distinct blocks that load an 80-bit
+value, only 10 are pure `fld:80 ... fstp:80` copies that a peephole could turn
+into an exact 10-byte move; 16 load a value that escapes the block entirely and
+14 do arithmetic with it.
 
-## `f2xm1` and the stock handoff
+### What would actually work
 
-`f2xm1` is solved on paper -- correctly rounded, so the `fpatan` recipe applies
-directly -- but BFME never reaches it, so no emitter was written.
-
-Routing an awkward opcode to stock Rosetta instead looks attractive and does
-not work. `X87_STOCK_OPS=fsin,f2xm1,fyl2xp1` makes every block containing one
-of those fall back, and the result is that the harness records **every input as
-zero**: the x87 state is destroyed, not just the listed opcode's result. An
-earlier note in this file claimed the mechanism was sound and only needed
-`cache.invalidate()` on the None path. That was wrong, and testing it takes two
-minutes with `x87diff.exe` -- do that before believing it again.
+Check the "some register has extra bits" flag **once per x87 run** rather than
+once per operation, and emit two versions of the run body. Runs are typically
+five to twenty operations, so the check amortises to near nothing, at the cost
+of roughly doubling emitted code for x87 runs. That is the only shape found so
+far that could be both exact and inside the load budget, and it has not been
+built.
 
 ## Reproducing a desync locally
 
