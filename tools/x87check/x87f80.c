@@ -17,6 +17,8 @@
 typedef unsigned long long u64;
 
 static u64 g_state = 0x2545F4914F6CDD1DULL;
+static u64 double_to_bits(double d) { u64 u; memcpy(&u, &d, 8); return u; }
+
 static u64 rnd(void) {
     g_state ^= g_state >> 12;
     g_state ^= g_state << 25;
@@ -61,6 +63,31 @@ int main(int argc, char **argv) {
         u64 out;
         memcpy(&out, dst, 8);
         printf("f80mul %016llX %016llX\n", ma ^ mb, out);
+    }
+
+    /* Arithmetic with an 80-bit MEMORY operand, which is what the game's
+       tally actually shows (fmul [80-bit] 228, fadd [80-bit] 174). This is a
+       different path from register-to-register arithmetic on values that were
+       loaded at 80 bits, and a much more contained one. */
+    for (long i = 0; i < n; i++) {
+        unsigned char b[10];
+        double a = 1.0 + (double)(rnd() % 1000) / 997.0, r;
+        u64 mb = rnd() | 0x8000000000000000ULL;
+        unsigned short sb = 0x3FFF;
+        memcpy(b, &mb, 8); memcpy(b + 8, &sb, 2);
+        __asm__ volatile("fldl %1\n\t" "fldt %2\n\t" "fmulp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a), "m"(b) : "st");
+        printf("f80memmul %016llX %016llX\n", mb, double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        unsigned char b[10];
+        double a = 1.0 + (double)(rnd() % 1000) / 997.0, r;
+        u64 mb = rnd() | 0x8000000000000000ULL;
+        unsigned short sb = 0x3FFF;
+        memcpy(b, &mb, 8); memcpy(b + 8, &sb, 2);
+        __asm__ volatile("fldl %1\n\t" "fldt %2\n\t" "faddp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a), "m"(b) : "st");
+        printf("f80memadd %016llX %016llX\n", mb, double_to_bits(r));
     }
     fflush(stdout);
     return 0;
