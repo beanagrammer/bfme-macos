@@ -133,8 +133,16 @@ file offset `0x13b34`-`0x14664` in
 `/Library/Apple/usr/libexec/oah/libRosettaRuntime`: 716 instructions, **zero
 floating-point instructions**, reducing by 2/pi as `0xDBC095777A5CF72D` and
 subtracting `0x921FB54442D18469`. Find it again by grepping `otool -tV` for
-`movk ... #0x243f, lsl #48`. A scalar call into it avoids what broke
-`X87_STOCK_OPS`, which handed over whole blocks and lost the x87 stack.
+`movk ... #0x243f, lsl #48`.
+
+Be warned about the size of that job. It is not a set of callable per-opcode
+routines: `0x102e4` is one function entered as `(ptr, mantissa, sign_exp,
+ptr)`, it spans about 17KB, and **six of its seven call sites are inside
+itself**. There is no opcode selector — x3 is a pointer at every one. Getting
+from there to "compute fsin" means reconstructing the control flow of a
+stripped 17KB function, whether the plan is to call it or to reimplement it.
+A scalar call would at least avoid what broke `X87_STOCK_OPS`, which handed
+over whole blocks and lost the x87 stack.
 
 ### What the residual looks like from outside
 
