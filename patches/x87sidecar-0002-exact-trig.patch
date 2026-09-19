@@ -1644,7 +1644,7 @@
          const uint64_t constsAddr =[m
              (padStartAddr + blobs.handler.size() + 0x7) & ~static_cast<uint64_t>(0x7);[m
 [1mdiff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp[m
-[1mindex e105286..2e50f02 100644[m
+[1mindex e105286..e33324e 100644[m
 [1m--- a/rosetta_loader/src/sidecar.cpp[m
 [1m+++ b/rosetta_loader/src/sidecar.cpp[m
 [36m@@ -9,6 +9,7 @@[m
@@ -1655,7 +1655,7 @@
  #include <array>[m
  #include <atomic>[m
  #include <cstdarg>[m
-[36m@@ -2380,6 +2381,46 @@[m [mTranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate[m
+[36m@@ -2380,6 +2381,58 @@[m [mTranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate[m
      dumpBlockIfNew(parentTask, reinterpret_cast<uint64_t>(tr.ir_module_data), req.block,[m
                     localIR, req.num_instrs);[m
  [m
@@ -1666,31 +1666,43 @@
 [32m+[m[32m    // mantissa) lose 11 bits the moment anything consumes them. Knowing whether[m
 [32m+[m[32m    // the game reaches those, and what consumes them, is the difference between[m
 [32m+[m[32m    // fixing a real desync and guessing.[m
+[32m+[m[32m    // X87_OPLOG=1 tallies every x87 opcode the game actually translates, and[m
+[32m+[m[32m    // flags 80-bit memory operands separately. Guessing which opcodes are[m
+[32m+[m[32m    // "risky" and logging only those is how fptan stayed unmeasured while it[m
+[32m+[m[32m    // was the second largest divergence in the game; this counts everything so[m
+[32m+[m[32m    // nothing can hide behind an assumption.[m
 [32m+[m[32m    if (getenv("X87_OPLOG") != nullptr) {[m
-[32m+[m[32m        static std::set<uint64_t> seen;[m
-[32m+[m[32m        static const char* kRisky[] = {"fldpi", "fldln2", "fldl2e", "fldlg2", "fldl2t",[m
-[32m+[m[32m                                       "fsin",  "fcos",   "fpatan", "fyl2xp1", "f2xm1",[m
-[32m+[m[32m                                       "fyl2x", "fptan",  "fsincos", "fprem"};[m
-[32m+[m[32m        bool risky = false;[m
-[32m+[m[32m        for (uint64_t i = 0; i < req.num_instrs && !risky; ++i) {[m
-[32m+[m[32m            const uint16_t op = localIR[i].opcode();[m
-[32m+[m[32m            const char* nm = (op < kOpcodeNames.size()) ? kOpcodeNames[op] : nullptr;[m
-[32m+[m[32m            for (const char* r : kRisky) {[m
-[32m+[m[32m                if (nm != nullptr && strcmp(nm, r) == 0) { risky = true; break; }[m
-[32m+[m[32m            }[m
+[32m+[m[32m        static std::map<std::string, uint64_t> tally;[m
+[32m+[m[32m        static std::set<uint64_t> seen_blocks;[m
+[32m+[m[32m        static uint64_t dumps = 0;[m
+[32m+[m[32m        if (!irc.hash_valid) {[m
+[32m+[m[32m            irc.hash = profile::hash_ir_stream(localIR, req.num_instrs);[m
+[32m+[m[32m            irc.hash_valid = true;[m
 [32m+[m[32m        }[m
-[32m+[m[32m        if (risky) {[m
-[32m+[m[32m            if (!irc.hash_valid) {[m
-[32m+[m[32m                irc.hash = profile::hash_ir_stream(localIR, req.num_instrs);[m
-[32m+[m[32m                irc.hash_valid = true;[m
+[32m+[m[32m        if (seen_blocks.insert(irc.hash).second) {[m
+[32m+[m[32m            for (uint64_t i = 0; i < req.num_instrs; ++i) {[m
+[32m+[m[32m                const uint16_t op = localIR[i].opcode();[m
+[32m+[m[32m                const char* nm = (op < kOpcodeNames.size()) ? kOpcodeNames[op] : nullptr;[m
+[32m+[m[32m                if (nm == nullptr) {[m
+[32m+[m[32m                    continue;[m
+[32m+[m[32m                }[m
+[32m+[m[32m                std::string key = nm;[m
+[32m+[m[32m                // An 80-bit memory operand cannot round-trip through a double,[m
+[32m+[m[32m                // whatever the opcode is, so count those apart.[m
+[32m+[m[32m                for (int k = 0; k < 2; ++k) {[m
+[32m+[m[32m                    const auto kind = localIR[i].operands[k].kind;[m
+[32m+[m[32m                    if ((kind == IROperandKind::MemRef || kind == IROperandKind::AbsMem) &&[m
+[32m+[m[32m                        localIR[i].operands[k].mem.size == IROperandSize::S80) {[m
+[32m+[m[32m                        key += " [80-bit]";[m
+[32m+[m[32m                        break;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                tally[key]++;[m
 [32m+[m[32m            }[m
-[32m+[m[32m            if (seen.insert(irc.hash).second) {[m
-[32m+[m[32m                std::string line = "[x87oplog] block " + std::to_string(irc.hash) + ":";[m
-[32m+[m[32m                for (uint64_t i = 0; i < req.num_instrs; ++i) {[m
-[32m+[m[32m                    const uint16_t op = localIR[i].opcode();[m
-[32m+[m[32m                    const char* nm = (op < kOpcodeNames.size()) ? kOpcodeNames[op] : "?";[m
-[32m+[m[32m                    line += " ";[m
-[32m+[m[32m                    line += (nm != nullptr ? nm : "?");[m
+[32m+[m[32m            if (++dumps % 25 == 0 || seen_blocks.size() < 4) {[m
+[32m+[m[32m                std::string line = "[x87tally]";[m
+[32m+[m[32m                for (const auto& kv : tally) {[m
+[32m+[m[32m                    line += " " + kv.first + "=" + std::to_string(kv.second);[m
 [32m+[m[32m                }[m
 [32m+[m[32m                line += "\n";[m
 [32m+[m[32m                fputs(line.c_str(), stdout);[m
