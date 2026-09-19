@@ -8,9 +8,7 @@
 #   bfme run <exe>   run any Windows program in the prefix
 #   bfme bootstrap   create/refresh the prefix and its settings
 #   bfme make-apps   (re)create the apps in ~/Applications
-#   bfme sync-safe on|off|status   trade x87 speed for results that match x86 players
 #   bfme collect-desync            gather the evidence after an online game went out of sync
-#   bfme validate-sync             play one match with the JIT off and collect the result
 #
 # Your macOS display resolution is never changed.
 set -u
@@ -55,11 +53,6 @@ cmd_arena() {
   # The Arena is the online path, and online is where x87 differences bite: the
   # JIT's transcendentals do not match the x87 every opponent is running on.
   # Say so here rather than let a match end in "out of sync" with no clue why.
-  if [ ! -f "$BFME_APP_SUPPORT/sync-safe" ]; then
-    print -r -- "  note: sync-safe is OFF. Fast, but the x87 JIT's results differ from"
-    print -r -- "        players on Windows, which can desync a ranked match."
-    print -r -- "        'bfme sync-safe on' is bit-exact, at a much slower load."
-  fi
   bfme_stop_wine
   bfme_ensure_wineserver
   bfme_configure_wine
@@ -117,7 +110,6 @@ cmd_doctor() {
   # which is the reference. Say so, rather than printing nothing and letting
   # silence read as "checks passed".
   if [ -n "${BFME_NO_X87:-}" ]; then
-    print -r -- "  x87            JIT OFF (sync-safe) -- bit-exact with x86, loads ~16x slower"
   fi
   local bench="$BFME_TOOLS/x87check/x87bench.exe" jit nojit ratio
   if [ -f "$bench" ] && [ -z "${BFME_NO_X87:-}" ]; then
@@ -254,53 +246,6 @@ cmd_make_apps() {
 # evidence still exists: the game writes a desync report naming the subsystem
 # that mismatched, and the Arena's log is truncated on its next launch. This
 # grabs all of it before that happens. Run it straight after the match.
-# One command for the experiment that decides whether the x87 JIT is what
-# desynchronises online games. It is the only question left that cannot be
-# answered from this machine, because it needs a real opponent.
-#
-# Turns the JIT off, starts the Arena, waits for the session to end, and
-# collects the evidence immediately -- the Arena rewrites its log on its next
-# launch, so doing it by hand afterwards usually means doing it too late.
-cmd_validate_sync() {
-  cmd_sync_safe on
-  local out="$HOME/Desktop/bfme-sync-test-$(date +%Y%m%d-%H%M%S)"
-  print -r --
-  print -r -- "  Starting the Arena with the x87 JIT off."
-  print -r -- "  Loading a match takes about five minutes. The frame rate is normal."
-  print -r -- "  Play one game, then leave the Arena."
-  print -r --
-  print -r -- "  Keep this terminal open: the evidence is gathered when the game exits."
-  print -r --
-  ( cmd_arena >/dev/null 2>&1 & )
-  # Give the Arena time to appear before watching for it to go away.
-  local w=0
-  while [ "$w" -lt 60 ]; do
-    pgrep -f "BfmeFoundationProject_OnlineArena.exe" >/dev/null && break
-    sleep 2; w=$((w+2))
-  done
-  if ! pgrep -f "BfmeFoundationProject_OnlineArena.exe" >/dev/null; then
-    print -r -- "  the Arena did not start; nothing to validate" >&2
-    return 1
-  fi
-  print -r -- "  Arena running. Waiting for the session to end..."
-  # The Arena restarts itself after its update check, so a plain "wait until the
-  # process is gone" ends the moment it blinks. Require a sustained absence.
-  local gone=0
-  while [ "$gone" -lt 60 ]; do
-    if pgrep -f "BfmeFoundationProject_OnlineArena.exe|lotrbfme.exe" >/dev/null; then
-      gone=0
-    else
-      gone=$((gone+5))
-    fi
-    sleep 5
-  done
-  print -r -- "  session ended; collecting"
-  cmd_collect_desync "$out"
-  print -r --
-  print -r -- "  If the match stayed in sync, the x87 JIT was the cause and"
-  print -r -- "  'bfme sync-safe on' is the fix. If it went out of sync anyway,"
-  print -r -- "  the collected report names what actually mismatched."
-}
 
 cmd_collect_desync() {
   local out="${1:-$HOME/Desktop/bfme-desync-$(date +%Y%m%d-%H%M%S)}"
@@ -326,7 +271,6 @@ cmd_collect_desync() {
 
   # Which x87 mode was in force, since that is the variable under test.
   { print -r -- "collected $(date)"
-    print -r -- "sync-safe: $([ -f "$BFME_APP_SUPPORT/sync-safe" ] && echo ON || echo OFF)"
     print -r -- "prefix:    $BFME_PREFIX_DIR"
     print -r -- "wine:      $BFME_WINE_ROOT"
     print -r -- "desync reports found: $found"
@@ -341,28 +285,6 @@ cmd_collect_desync() {
   fi
 }
 
-cmd_sync_safe() {
-  local marker="$BFME_APP_SUPPORT/sync-safe"
-  case "$1" in
-    on)
-      mkdir -p "$BFME_APP_SUPPORT" || bfme_die "could not create $BFME_APP_SUPPORT"
-      : > "$marker" || bfme_die "could not write $marker"
-      print -r -- "sync-safe ON: x87 runs on Rosetta, which is bit-exact with x86."
-      print -r -- "  Loads and x87-heavy work get roughly 9x slower. Frame rate is unaffected."
-      print -r -- "  This applies to the apps launched from Spotlight too."
-      ;;
-    off)
-      rm -f "$marker"
-      print -r -- "sync-safe OFF: the x87 JIT is on. Fast, but its transcendentals are"
-      print -r -- "  one unit in the last place off from real x87, which can desync online games."
-      ;;
-    status)
-      if [ -f "$marker" ]; then print -r -- "sync-safe is ON  (bit-exact, slower)"
-      else print -r -- "sync-safe is OFF (fast, may desync online)"; fi
-      ;;
-    *) print -r -- "usage: bfme sync-safe on|off|status" >&2; return 2 ;;
-  esac
-}
 
 case "${1:-}" in
   launcher)   cmd_launcher ;;
@@ -371,9 +293,7 @@ case "${1:-}" in
   doctor)     cmd_doctor ;;
   bootstrap)  cmd_bootstrap ;;
   make-apps)  cmd_make_apps ;;
-  sync-safe)  shift; cmd_sync_safe "${1:-status}" ;;
   collect-desync) shift; cmd_collect_desync "${1:-}" ;;
-  validate-sync)  cmd_validate_sync ;;
   prefix-path) print -r -- "$BFME_PREFIX_DIR" ;;
   wine-path)  print -r -- "$BFME_WINE_ROOT" ;;
   run)        shift; cmd_run "$@" ;;

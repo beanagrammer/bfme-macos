@@ -317,63 +317,61 @@ making the handoff work means reverse-engineering what Rosetta's own helper
 expects there. The attempt is kept at `patches/x87sidecar-0001-exact-mode.patch`,
 marked as broken.
 
-### What does work, and what it costs
+### What works
 
-Turning the JIT off. Rosetta's emulation is bit-exact, and `bfme sync-safe on`
-switches to it persistently, including for the apps launched from Spotlight.
+Reproducing what x87 actually computes, in the JIT, with `X87_EXACT=1`. This is
+the opposite of making the transcendentals more accurate, which moves you away
+from your opponents rather than towards them. Each opcode turned out to have a
+specific discoverable quirk:
 
-| | skirmish load | in-game |
-| --- | --- | --- |
-| JIT (default) | 19.1 s | 38.5 fps |
-| `sync-safe on` | 311.5 s | 33.8 fps |
+| opcode | blocks in a real match | fast path | `X87_EXACT=1` |
+| --- | --- | --- | --- |
+| `fsin` | 67 | 63% differ | 0.01% |
+| `fcos` | 59 | 70% differ | 0.01% |
+| `fpatan` | 17 | 29% differ | 0% |
+| `fptan` | 15 | 39% differ | 0.03% |
+| `fsincos` | 2 | 0% | 0% |
+| `fyl2xp1` | 1 | 50% differ | 0% |
+| `f2xm1` | 1 | 67% differ | 0% in domain |
 
-Note the shape: the frame rate barely moves, so the simulation during play is not
-especially x87-bound. Almost all of the cost is in loading.
+It costs about a tenth of a second of level load and nothing measurable in
+play: 18.96 s against 18.85 s, both at 38.5 fps, back to back on one machine.
+`patches/x87sidecar-README.md` has the details and the traps.
 
-### Why there is no fast correct option
+Turning the JIT off is not an option. It loads in 311 s against 19 s, and a
+real match is unplayable. The switch that did this has been removed rather than
+left standing as a suggestion.
 
-The obvious fix is to make the JIT's transcendentals accurate. It does not work,
-and the reason is worth writing down so nobody tries it again.
+### What is still wrong
 
-x87 itself is not correctly rounded. Measured over 4,000 inputs against stock
-Rosetta: below pi/4 it differs from the correctly-rounded double on 1.8% of
-inputs, and above 200 on 14.1% of them, by as much as 393 ulp. That is its
-66-bit pi reduction showing through, and Rosetta reproduces it faithfully.
+The game still goes out of sync, reproduced locally, so the remaining
+divergence is real and not theoretical.
 
-So being more accurate moves you *away* from your opponents, not towards them.
-Matching x86 players means reproducing x87's own reduction and polynomial, which
-is undocumented microcode, and for lockstep "nearly" is the same as "no".
+**The constant loads.** `fldpi` and friends carry a 64-bit mantissa on x87.
+x87sidecar stores every x87 register as a double, deliberately -- `X87State.st`
+is `double[8]` with a comment saying the 80-bit format is dropped -- so the
+constant arrives eleven bits short and any arithmetic on it differs from real
+x87 on about a quarter of inputs. The game reaches two such sites, one of them
+the C runtime's `exp`/`pow`. Correcting it where the load fuses with its
+consumer does not work: that fusion is never reached in this build, and one of
+the two sites is a bare `fldpi` whose consumer is in a different block, which no
+in-block fix can reach. A real fix means the sidecar carrying the low half of
+each register alongside Rosetta's state.
 
-That is why `sync-safe` is not a placeholder for a better fix. Short of a
-bit-exact x87 implementation, which is what Rosetta already is, there is no
-faster correct option.
+**The residuals.** `fsin` and `fcos` at 0.01%, `fptan` at 0.03%. For lockstep
+that is still a desync, just a rarer one. Reading x87's own answer at full
+64-bit width (`fstpt` at `PC=64`) shows its sine sits up to 1.08 ulp from the
+truth where correct rounding would cap at 0.5, and binning that error by the
+reduced argument gives a mean indistinguishable from zero, so it is not a
+smooth function that could be corrected.
 
-### Confirmed
+### How to test a change
 
-Tested in a real online game on 2026-09-19. With `sync-safe on`, so the x87 JIT
-off and x87 running on Rosetta's emulation, a Freeplay network match ran without
-going out of sync. The same player's earlier match, with the JIT on, desynced
-within seconds.
-
-So the JIT's transcendental divergence is the cause. That settles what had been
-the open question all along, and it makes the case for the upstream fix
-concrete rather than theoretical: this is not a hypothetical risk to a lockstep
-game, it is a reproduced one.
-
-It also sharpens the cost. The JIT is worth roughly 16x on load and, in a real
-match with a full unit count, noticeably more in play than the 38.5 against 33.8
-fps a quiet skirmish suggested. Turning it off entirely is correct and not
-practical. Routing only the transcendentals to stock -- 26 instruction sites out
-of 13,728 -- is the fix that would be both, and it is blocked on
-`X87_STOCK_OPS`.
-
-### Previously unproven
-
-That any of this causes the desync actually seen online. BFME executes 26
-divergent instruction sites out of 13,728 translated, so the code paths are
-reached, but whether any sits in the simulation rather than rendering is unknown.
-Three ways to settle it were tried and all are blocked: a second instance for a
-LAN test is refused with "your serial is already in use", `-deepCRC` parses but
-writes nothing in a release build, and replays are not saved even on a clean exit
-from the pause menu. The remaining way to know is to play a real online match
-with `sync-safe on` and see whether the desync stops.
+Two clients on this Mac, in separate Wine prefixes, playing each other over
+LAN. One runs the JIT under test and the other runs `BFME_NO_X87=1` as the
+stand-in for a Windows opponent. This shows the real "Out of Synch" dialog and
+needs no second machine and no online match. `patches/x87sidecar-README.md`
+lists the traps, of which the important one is to capture two frames a second
+and keep every file: the dialog appears and the match then falls back to a
+score screen that looks like an ordinary ending, so sparse sampling misses it
+and produces a confident wrong answer.
