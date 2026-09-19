@@ -76,24 +76,68 @@ Agreement with real x87, 20000 cases per opcode:
 
 ## The fsin residual
 
-Two inputs in 20000 still differ, both by 1 ulp. They are not a constant or an
-algorithm problem:
+Two inputs in 20000 still differ, both by 1 ulp. The cause is settled, and it
+is not something this patch can fix.
+
+Storing with `fstpt` at `PC=64` instead of to a double shows x87's own answer
+at full mantissa width. Against the true sine of the exactly-reduced argument,
+over 1500 inputs:
+
+| | |
+| --- | --- |
+| mean error | -0.003 ulp64 |
+| standard deviation | 0.32 ulp64 |
+| largest | 1.08 ulp64 |
+| beyond 0.6 ulp64 | 59 of 1502 |
+
+Correct rounding would cap at 0.5, so x87's sine simply carries its own
+approximation error of about an ulp at 64-bit width -- which is what Intel
+documents. The two failing inputs sit at +0.69 and +0.59 ulp64.
+
+Binning that error by the reduced argument gives a mean indistinguishable from
+zero in every bin, so it is not a smooth function of `r` and cannot be fitted
+as a correction term. It would need Intel's actual polynomial.
+
+Things that were ruled out along the way, each cheap to re-check:
 
 * Sweeping the reduction constant from 64 to 80 bits never reaches 100%. 66
   bits fixes almost everything and breaks these two; 64 bits fixes these two
   and breaks forty others.
 * Rounding the reduced argument to 64 bits, as an x87 register would, changes
-  nothing.
+  nothing -- nor does rounding each Cody-Waite step to 64 bits, which is how
+  x87 would actually carry the reduction.
 * Computing the sine of the exactly-reduced argument in 120 digits agrees with
   *our* answer, not x87's.
 * Generating 2500 inputs that land near a 53-bit rounding midpoint and asking
-  x87 directly: every disagreement sits within 0.0005 of the exact midpoint,
-  and even there only about 10% flip.
+  x87 directly: every disagreement sits within 0.0005 of the midpoint, and
+  even there only about 10% flip.
 
-So x87's own sine carries a sub-ulp error, around 2^-64 relative, whose sign
-varies per input. Matching it would need Intel's actual polynomial. What is
-left is a ~1e-4 chance per *distinct* near-midpoint argument, against 63%
-before.
+What is left is a ~1e-4 chance per *distinct* near-midpoint argument, against
+63% before.
+
+## Everything that is not a transcendental
+
+Worth stating because it was never measured before: with the control word at
+0x027F, x87 rounds the mantissa to 53 bits but keeps a **15-bit exponent**,
+while the JIT holds intermediates in ARM doubles with 11. A product that
+overflows a double and is then divided back into range is finite on x86 and
+infinite in the JIT, and nothing about that would show up in an `fsin`
+comparison.
+
+`x87ops.exe` tests that directly, with chains whose intermediate is left on the
+x87 stack. Results over 5000 cases each:
+
+| | game-plausible magnitudes | including 1e+-300 |
+| --- | --- | --- |
+| `fadd` `fsub` `fmul` `fdiv` | 0% | up to 0.04% |
+| `fprem` | 0% | 20.4% |
+| `fscale` `frndint` `fsqrt` | 0% | 0% |
+| `(a*b)/c`, `(a/b)*c` chains | 0% | 1.2% |
+| sum of products | 0% | 0% |
+
+So the arithmetic base is sound for anything this game does. Every divergence
+needs either an intermediate outside the double exponent range or a denormal
+result. `fldpi` agrees exactly as well.
 
 ## `f2xm1` and the stock handoff
 
@@ -118,6 +162,12 @@ minutes with `x87diff.exe` -- do that before believing it again.
 * `x87replay.exe` runs a list of inputs you choose rather than random ones,
   reading `<op> <hex> [<hex>]` lines. This is how the near-midpoint probe above
   was done, and it is the way to replay operands a real game session produced.
+* `x87ops.exe` covers ordinary arithmetic, including chains that leave an
+  intermediate outside the double exponent range. Pass `tame` as a second
+  argument to restrict it to magnitudes a game actually produces.
+* `x87x80.exe` runs at `PC=64` and stores with `fstpt`, so x87's answer comes
+  out at full mantissa width instead of through a 53-bit rounding. This is the
+  only way to see what x87's own error actually is.
 * `x87mirror.py` mirrors each emitter **instruction for instruction**, fused
   multiply-adds included, and scores it against a reference file.
 
