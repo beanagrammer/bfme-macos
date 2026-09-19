@@ -252,6 +252,34 @@ index d4e1b3b..d1625a0 100644
  
          // Pop (always true for m80fp — there is no non-popping FST m80fp)
          if (is_fstp) {
+diff --git a/rosetta_core/src/TranslatorX87Fusion.cpp b/rosetta_core/src/TranslatorX87Fusion.cpp
+index 051a33e..df7d7a0 100644
+--- a/rosetta_core/src/TranslatorX87Fusion.cpp
++++ b/rosetta_core/src/TranslatorX87Fusion.cpp
+@@ -15,6 +15,7 @@
+ #include "rosetta_core/TranslationResult.h"
+ #include "rosetta_core/TranslatorHelpers.hpp"
+ #include "rosetta_core/TranslatorX87.h"
++#include "rosetta_core/TranslatorX87Transcendental.hpp"
+ #include "rosetta_core/TranslatorX87Helpers.hpp"
+ 
+ namespace TranslatorX87 {
+@@ -199,6 +200,7 @@ static void emit_fld_value(AssemblerBuffer& buf, TranslationResult& a1,
+ // Returns 0 if the pair is not fusable (caller translates individually).
+ // =============================================================================
+ 
++
+ static auto try_fuse_fld_arithp(TranslationResult* a1, IRInstr* fld_instr, IRInstr* arithp_instr)
+     -> std::optional<int> {
+     // ── 1. Classify the FLD source ───────────────────────────────────────────
+@@ -2595,6 +2597,7 @@ static auto try_fuse_fstp_fld(TranslationResult* a1, IRInstr* fstp_instr, IRInst
+ 
+ static auto try_fuse_fld_group(TranslationResult* tr, IRInstr* instrs, int64_t num, int64_t idx,
+                                uint64_t disabled_mask) -> std::optional<int> {
++
+     IRInstr* cur = &instrs[idx];
+     IRInstr* next = &instrs[idx + 1];  // caller guarantees idx+1 < num
+ 
 diff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp
 index 1461ac9..abea4a1 100644
 --- a/rosetta_core/src/TranslatorX87Transcendental.cpp
