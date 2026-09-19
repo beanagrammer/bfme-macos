@@ -85,10 +85,16 @@ An earlier version of this file said BFME "never reaches `f2xm1`, `fyl2x`,
 Everything else here was being tuned while the second largest divergence sat
 unmeasured.
 
-`X87_OPLOG=1` prints, once per distinct block, any translated block containing
-an opcode the JIT cannot reproduce exactly, with the whole instruction sequence
-around it. Run it over an actual match rather than reasoning about which
-opcodes a game "should" use.
+`X87_OPLOG=1` tallies every x87 opcode the game translates, and prints the full
+instruction sequence of any block that loads an 80-bit value. Run it over an
+actual match rather than reasoning about which opcodes a game "should" use.
+
+One caveat about reading it. Only `fld`, `fstp`, `fbld` and `fbstp` take an
+80-bit memory operand; x87 arithmetic takes m32 and m64 only. An earlier
+version tagged any opcode whose operand size field read as S80, which produced
+`fmul [80-bit]` and `nop [80-bit]` and sent a whole investigation after an
+instruction form that does not exist. The tally only tags the four opcodes that
+can really carry one.
 
 ## fptan
 
@@ -194,9 +200,7 @@ Correcting this in `try_fuse_fld_arithp` does nothing -- that fusion never sees
 a constant load in this build, confirmed by instrumenting it and getting zero
 hits. The IR path is where these go.
 
-## The 80-bit values, which are not fixable this way
-
-This is the remaining cause of the desync, and it is architectural.
+## The 80-bit values
 
 `X87State.st` is `double[8]`, deliberately: the comment says the 80-bit format
 is dropped, and the 8-byte stride is what makes scaled register-offset
@@ -205,49 +209,41 @@ addressing possible. But BFME uses `long double`. One skirmish translates 516
 not just the C runtime -- contains hundreds of `fld m80` and thousands of
 `fstp m80`.
 
-`x87f80.exe` measures the cost. A round trip loses the low eleven bits:
+### Storage: fixed
 
-    input   AD5DB60B4C5D45D4
-    JIT     AD5DB60B4C5D4800
-    Rosetta AD5DB60B4C5D45D4
+The original bytes go to a side table tagged with the double they narrowed to,
+and an 80-bit store puts them back while the register still holds that exact
+double. Because a 53-bit precision control makes every arithmetic result 53
+bits, a mismatched tag correctly reads as "no saved value", so arithmetic never
+has to clear anything. That is what keeps it off the hot path: load stays at
+18.93 s and 38.2 fps.
 
-99.92% of round trips differ, and 32% of 80-bit multiplies. Nothing else comes
-close: every transcendental is exact bar a 1e-4 residual, and every arithmetic
-form including the constants is at zero. A 1e-4 rate cannot desync a match in
-fourteen seconds; this can.
+A round trip went from 99.92% differing to zero. Three things had to be right,
+and each one failed silently first:
 
-### Why it cannot be fixed cheaply, with numbers
+* **The table cannot live in the constants.** They share a page with
+  `OUR_HANDLER` and must stay read-execute. Stores into them are dropped with
+  no fault whatsoever, so the mechanism simply did nothing. The loader now
+  allocates a writable guest page and publishes its address.
+* **The original bytes cannot be parked on SP** across the conversion. That
+  trips Rosetta's `arm runtime stack is in use` assertion when a signal lands
+  mid-sequence. They go in FPRs instead, which are a separate pool from the
+  GPRs the conversion needs.
+* **Both halves must fit in two or three scratch GPRs.** An earlier version
+  shuttled the bytes through integer registers, needed five, and never emitted
+  at exactly the sites that mattered -- the ones with three free. Storing
+  straight from FPRs fixed it.
 
-The fix is a parallel low half for all eight registers. That touches 66 store
-sites and 98 load sites, and every arithmetic operation has to handle a
-non-zero low half on its inputs.
+Debugging that took sentinels, not reasoning: write a recognisable constant
+from the emitter and see whether it appears. Reading `0x3FF921FB54442D18` back
+out of the "shadow" is how the offset bug below was found.
 
-Measured with a scaffold that added three instructions to each arithmetic op in
-the IR lowering:
+### Operands: not fixed
 
-| | skirmish load |
-| --- | --- |
-| baseline | 19.00 s |
-| +3 instructions per arithmetic op | 21.42 s |
-
-So roughly 0.8 s of load per instruction added to the hot arithmetic path,
-against about 1 s of headroom under the 20 s target. A correct implementation
-needs at least a check plus a correction path, so **bit-exactness and a
-sub-20-second load are in direct conflict on this design**.
-
-Nor can it be narrowed cheaply. Of 40 distinct blocks that load an 80-bit
-value, only 10 are pure `fld:80 ... fstp:80` copies that a peephole could turn
-into an exact 10-byte move; 16 load a value that escapes the block entirely and
-14 do arithmetic with it.
-
-### What would actually work
-
-Check the "some register has extra bits" flag **once per x87 run** rather than
-once per operation, and emit two versions of the run body. Runs are typically
-five to twenty operations, so the check amortises to near nothing, at the cost
-of roughly doubling emitted code for x87 runs. That is the only shape found so
-far that could be both exact and inside the load budget, and it has not been
-built.
+An 80-bit value used directly as an arithmetic operand still differs, because
+x87 multiplies with all 64 bits and the JIT uses 53. Measured at 24-33%
+depending on the operation. Storage was fixable without touching arithmetic;
+this is not, and the measurement in the next section is why.
 
 ## Reproducing a desync locally
 

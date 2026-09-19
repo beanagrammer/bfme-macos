@@ -253,7 +253,7 @@ index d4e1b3b..d1625a0 100644
          // Pop (always true for m80fp — there is no non-popping FST m80fp)
          if (is_fstp) {
 diff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp
-index 1461ac9..ab032ba 100644
+index 1461ac9..abea4a1 100644
 --- a/rosetta_core/src/TranslatorX87Transcendental.cpp
 +++ b/rosetta_core/src/TranslatorX87Transcendental.cpp
 @@ -3,11 +3,14 @@
@@ -309,7 +309,7 @@ index 1461ac9..ab032ba 100644
  };
  
  static_assert(offsetof(rosetta_core::TranscendentalConstants, inv_pi) ==
-@@ -297,8 +331,613 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
+@@ -297,8 +331,620 @@ void emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,
  // here clobbered guest xmm0 and corrupted any loop accumulating across
  // the op.  Peak concurrent pool FPRs: 4 during reduction (Dx,Dn,Dr,Dtmp),
  // 7 during the polynomial (Dr,Dy + 5) — matches peak_live_fprs().
@@ -633,11 +633,18 @@ index 1461ac9..ab032ba 100644
 +// Xd = Xn + off. ADD's immediate is 12 bits, and the atan table sits past
 +// 4095 bytes into the constant pool, so this may take two instructions.
 +static void x87e_add_off(AssemblerBuffer& buf, int Xd, int Xn, int off) {
-+    const int first = off > 4095 ? 4095 : off;
-+    emit_add_imm(buf, 1, 0, 0, 0, first, Xn, Xd);
-+    if (off > first) {
-+        emit_add_imm(buf, 1, 0, 0, 0, off - first, Xd, Xd);
-+    }
++    // Two adds only reach 8190. The constant block is already past 7700 bytes,
++    // so loop instead: an offset beyond the pair's reach encoded silently
++    // wrong and read a neighbouring constant, which is a very quiet way to
++    // produce a plausible wrong answer.
++    int remaining = off;
++    int src = Xn;
++    do {
++        const int step = remaining > 4095 ? 4095 : remaining;
++        emit_add_imm(buf, 1, 0, 0, 0, step, src, Xd);
++        remaining -= step;
++        src = Xd;
++    } while (remaining > 0);
 +}
 +
 +// (Dah,Dal) ^= the sign bit parked in frame slot s. Dt is a scratch FPR; two
@@ -923,7 +930,7 @@ index 1461ac9..ab032ba 100644
      // 1. Range reduction → Dr, Xqn.  Last read of Dx.
      const int Dn = alloc_free_fpr(a1);
      const int Xqn = alloc_free_gpr(a1);
-@@ -374,6 +1013,112 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
+@@ -374,6 +1020,112 @@ void emit_clear_x87_cc_bits(TranslationResult& a1, AssemblerBuffer& buf, int Xba
      free_gpr(a1, Wd_sw);
  }
  
@@ -1036,7 +1043,7 @@ index 1461ac9..ab032ba 100644
  int emit_inline_fsin(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                       int Wd_tmp) {
      const int Dres = emit_inline_sin_or_cos(a1, buf, Xbase, Wd_top, Wd_tmp, TrigReduceMode::Sin);
-@@ -410,6 +1155,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
+@@ -410,6 +1162,116 @@ int emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int
  // Returns the pool FPR holding 2^x - 1 (caller stores + frees it).  All
  // working registers come from the scratch pools; internal FPR pressure
  // peaks at 6 (step 10: Dx, Dp_a, Dscale, Dscalem1_a, Dscalem1_b, Dabs).
@@ -1153,7 +1160,7 @@ index 1461ac9..ab032ba 100644
  int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                        int Wd_tmp) {
      const int Xst_base = x87_get_st_base(a1);
-@@ -425,6 +1280,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -425,6 +1287,22 @@ int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
      assert(consts_addr != 0 && "transcendental constants not installed");
      emit_movz_movk_abs64(buf, Xconst, consts_addr);
  
@@ -1176,7 +1183,7 @@ index 1461ac9..ab032ba 100644
      // 3. Range reduction via shift trick: z = x + shift; n = z - shift; u = bits(z); r = x - n
      const int Dz_then_n = alloc_free_fpr(a1);
      const int Dshift = alloc_free_fpr(a1);
-@@ -821,6 +1692,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
+@@ -821,6 +1699,19 @@ int emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in
  // polynomial peak).  Caller keeps ownership of Xconst.
  int emit_inline_fpatan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in, int Dx_in,
                              int Xconst) {
@@ -1196,7 +1203,7 @@ index 1461ac9..ab032ba 100644
      // 1. sign_xy = (bits(x) ^ bits(y)) & 0x8000000000000000
      const int Xsign_xy = alloc_free_gpr(a1);
      {
-@@ -1005,7 +1889,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1005,7 +1896,201 @@ int emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
  // ownership (frees it after its last read in step 4, before the step-6
  // peak-pressure window).  Caller keeps ownership of Xconst.  Does NOT
  // clear C0..C3; the wrapper does.
@@ -1398,7 +1405,7 @@ index 1461ac9..ab032ba 100644
      // 1. q = round(x · 2/π) via FMA shift trick
      const int Dq = alloc_free_fpr(a1);
      {
-@@ -1255,6 +2333,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
+@@ -1255,6 +2340,198 @@ int emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i
      return Dq;
  }
  
@@ -1597,7 +1604,7 @@ index 1461ac9..ab032ba 100644
  int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,
                          int Wd_tmp) {
      // x86 fyl2xp1: ST(1) := ST(1) * log2(ST(0) + 1); pop.  x87 spec
-@@ -1287,6 +2557,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
+@@ -1287,6 +2564,27 @@ int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
      const int Dy = alloc_free_fpr(a1);
      emit_load_st(buf, Xbase, Wd_top, depth_st1, Wd_tmp, Dy, Xst_base);
  
@@ -1958,7 +1965,7 @@ index c526c02..3089c8a 100644
              return 1;
          }
 diff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp
-index e105286..dfb0b72 100644
+index e105286..92df0d2 100644
 --- a/rosetta_loader/src/sidecar.cpp
 +++ b/rosetta_loader/src/sidecar.cpp
 @@ -9,6 +9,7 @@
@@ -1969,7 +1976,7 @@ index e105286..dfb0b72 100644
  #include <array>
  #include <atomic>
  #include <cstdarg>
-@@ -2380,6 +2381,102 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
+@@ -2380,6 +2381,108 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
      dumpBlockIfNew(parentTask, reinterpret_cast<uint64_t>(tr.ir_module_data), req.block,
                     localIR, req.num_instrs);
  
@@ -2001,9 +2008,15 @@ index e105286..dfb0b72 100644
 +                    continue;
 +                }
 +                std::string key = nm;
-+                // An 80-bit memory operand cannot round-trip through a double,
-+                // whatever the opcode is, so count those apart.
-+                for (int k = 0; k < 2; ++k) {
++                // Only fld, fstp, fbld and fbstp actually take an 80-bit
++                // memory operand; x87 arithmetic takes m32 and m64 only. On
++                // every other opcode the size field is not meaningful, and
++                // tagging those produced "fmul [80-bit]" and even
++                // "nop [80-bit]", which is misleading enough to have sent one
++                // investigation the wrong way entirely.
++                const bool can_be_m80 = strcmp(nm, "fld") == 0 || strcmp(nm, "fstp") == 0 ||
++                                        strcmp(nm, "fbld") == 0 || strcmp(nm, "fbstp") == 0;
++                for (int k = 0; can_be_m80 && k < 2; ++k) {
 +                    const auto kind = localIR[i].operands[k].kind;
 +                    if ((kind == IROperandKind::MemRef || kind == IROperandKind::AbsMem) &&
 +                        localIR[i].operands[k].mem.size == IROperandSize::S80) {
