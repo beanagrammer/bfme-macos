@@ -1,23 +1,26 @@
-# Patch for x87sidecar: bit-exact FSIN/FCOS
+# Patch for x87sidecar: bit-exact x87 transcendentals
 
 `x87sidecar-0002-exact-trig.patch` applies to
 [athei/x87sidecar](https://github.com/athei/x87sidecar) at **v1.6.0** and adds
-`X87_EXACT=1`, which makes FSIN and FCOS match real x87 bit for bit at almost
-no cost.
+`X87_EXACT=1`, which makes `fsin`, `fcos`, `fpatan` and `fyl2xp1` match real
+x87 for about a tenth of a second of extra level load and no measurable frame
+rate.
 
 ## Why
 
 BFME is a lockstep RTS: only inputs cross the network, every client re-derives
 the same state, and one differing bit desynchronises the match. The JIT's
-inline transcendentals disagree with real x87 on 63% of `fsin` and 70% of
-`fcos` results. That was confirmed to break a real online game, and confirmed
-fixed by running x87 on stock Rosetta instead.
+inline transcendentals disagree with real x87 on most inputs. That was
+confirmed to break a real online game, and confirmed fixed, for the opcodes
+done at the time, by running x87 on stock Rosetta instead.
 
 ## What x87 actually computes
 
-Not undocumented microcode, which is what we assumed for a long time. It
-reduces the argument using **pi rounded to 66 significant bits**, then rounds
-the result correctly. Measured against a live reference over 2500 inputs:
+Each opcode turned out to have a specific, discoverable quirk. None of them is
+"be more accurate" -- twice, being more accurate than x87 was the bug.
+
+**`fsin` / `fcos`** reduce the argument using **pi rounded to 66 significant
+bits**, then round correctly. Over 2500 inputs:
 
 | reduction constant | matches real x87 |
 | --- | --- |
@@ -27,78 +30,125 @@ the result correctly. Measured against a live reference over 2500 inputs:
 | pi to 80 bits | 98.7% |
 | the host's libm | 95.4% |
 
-So "make the transcendentals more accurate" is the wrong goal: correct rounding
-against the *true* pi disagrees with x87 on ~5% of inputs and by up to 393 ulp
-for large arguments.
+Correct rounding against the *true* pi disagrees with x87 on ~5% of inputs and
+by up to 393 ulp for large arguments.
 
-## What the patch does
+**`fpatan`** needs no special constant: x87 is correctly rounded here, so the
+whole job is evaluating atan2 to better than half an ulp.
 
-Keeps the existing shape -- reduce mod pi, sine series only, flip the sign on
-an odd multiple, no quadrant branch, no cosine polynomial -- and changes two
-things:
+**`fyl2xp1`** computes `y * log2(1+x)`, and exists so that a small `x` keeps
+its significance. x87 does not deliver that: it forms `1+x` **rounded to a
+64-bit mantissa** and takes log2 of that value, throwing away whatever fell off
+the end. For `x` near 1e-6 the discarded part dominates, which is why the
+disagreement looked so large and so erratic. Reproducing the loss is the entire
+fix -- it moves the opcode from 50% agreement to exact on 20000/20000.
 
-1. the reduction constant becomes the 66-bit pi (which needs only two doubles;
-   the third term is exactly zero), and
-2. the reduction and the series are carried in double-double.
+The fast path had gone to real trouble to avoid this, with a log1p-style
+correction term, on the reasonable assumption that losing `x` was a bug.
 
-The reduced argument and its square live in a 32-byte stack frame, because the
-8-FPR pool cannot hold a double-double Horner otherwise. SP is a usable stack
-inside a translated block.
+**`f2xm1`** is simply correctly rounded (624/624 on `|x| <= 1`).
+
+All of them land the result in an 80-bit register and only then round to the 53
+bits the control word asks for, so a 106-bit double-double has to be snapped
+onto the 64-bit grid before the final round.
 
 ## Measured
 
-| | skirmish load | in-game | `fsin` | `fcos` |
-| --- | --- | --- | --- | --- |
-| stock v1.6.0 | 19.1 s | 38.5 fps | 63% differ | 70% differ |
-| **this patch, `X87_EXACT=1`** | **23.2 s** | **38.3 fps** | **0%** | **0%** |
-| JIT disabled entirely | 311.5 s | 33.8 fps | 0% | 0% |
+Same machine, same script, back to back, at 2560x1440:
 
-Raw x87 throughput is unchanged: 55.9 against 54.9 Miter/s.
-
-## Where each opcode stands
-
-BFME reaches five of these, measured by logging every opcode the sidecar
-translates during a real game: `fsin` 9 sites, `fcos` 7, `fpatan` 5,
-`fyl2xp1` 4, `fldpi` 1. It never reaches `f2xm1`, `fyl2x`, `fptan`, `fprem`
-or `fsincos`.
-
-| opcode | sites | state |
+| | skirmish load | in-game |
 | --- | --- | --- |
-| `fsin` | 9 | **exact**, this patch |
-| `fcos` | 7 | **exact**, this patch |
-| `fpatan` | 5 | algorithm verified exact, emitter not written |
-| `fyl2xp1` | 4 | see below -- cannot be recomputed |
-| `fldpi` | 1 | not looked at |
-| `f2xm1` | 0 | not reached by this game |
+| stock v1.6.0 (`X87_EXACT=0`) | 18.85 s | 38.5 fps |
+| **this patch, `X87_EXACT=1`** | **18.96 s** | **38.5 fps** |
+| JIT disabled entirely | 311.5 s | 33.8 fps |
 
-`fpatan` needs no special constant: x87 is correctly rounded there, confirmed
-1200/1200. `tools/x87check/x87atan-model.py` in the bfme-macos repo has a
-verified double-double scheme (2000/2000) designed to be emittable without
-branches -- reciprocal fold as a min/max select, a 17-entry table of
-atan(j/16), an 8-term series. It just needs writing as an emitter.
+Agreement with real x87, 20000 cases per opcode:
 
-`fyl2xp1` is the awkward one. x87 is **not** correctly rounded for it: inside
-its defined domain, for |x| between 1e-6 and 0.01, it sits 2 to 3 ulp off the
-correctly-rounded value on 39% of inputs, while outside that band it is exact.
-So it cannot be reproduced by computing it accurately -- it would need x87's
-own algorithm. The natural answer is to route just that opcode to stock
-Rosetta, which is affordable precisely because it is rare, but a first attempt
-at a selective handoff did not work and was reverted. Note that the handoff
-mechanism itself is sound once `cache.invalidate()` is added to the None path;
-the difficulty is making it fire only for the chosen opcodes.
+| opcode | sites in BFME | fast path | this patch |
+| --- | --- | --- | --- |
+| `fsin` | 9 | 63% differ | **0.01% differ** |
+| `fcos` | 7 | 70% differ | **0%** |
+| `fpatan` | 5 | 29% differ | **0%** |
+| `fyl2xp1` | 4 | 50% differ (in domain) | **0%** |
+| `fsqrt` | -- | 0% (the control) | 0% |
+| `f2xm1` | 0 | 67% differ | 67% differ, not reached |
+| `fldpi` | 1 | not looked at | |
 
-## On the double rounding
+## The fsin residual
 
-x87 computes into an 80-bit register and only then rounds to the 53 bits the
-control word asks for. Collapsing a 106-bit double-double straight to 53
-disagrees at near-ties -- one `fcos` input in 3000, where the true value sits
-0.49992 through an ulp. The patch snaps the low half onto the 64-bit grid
-first, which removes that case. Worth knowing if you touch the tail of the
-sequence: an earlier attempt scaled the add-subtract rounding magic by the
-exponent, which is wrong; the magic is a plain 1.5 * 2^52.
+Two inputs in 20000 still differ, both by 1 ulp. They are not a constant or an
+algorithm problem:
 
-## Reproducing the measurements
+* Sweeping the reduction constant from 64 to 80 bits never reaches 100%. 66
+  bits fixes almost everything and breaks these two; 64 bits fixes these two
+  and breaks forty others.
+* Rounding the reduced argument to 64 bits, as an x87 register would, changes
+  nothing.
+* Computing the sine of the exactly-reduced argument in 120 digits agrees with
+  *our* answer, not x87's.
+* Generating 2500 inputs that land near a 53-bit rounding midpoint and asking
+  x87 directly: every disagreement sits within 0.0005 of the exact midpoint,
+  and even there only about 10% flip.
 
-`tools/x87check` in this repo: `x87diff.exe` plus `x87diff.py` for the
-differential rate, and `x87exact-model.py` for the offline model the algorithm
-was derived from.
+So x87's own sine carries a sub-ulp error, around 2^-64 relative, whose sign
+varies per input. Matching it would need Intel's actual polynomial. What is
+left is a ~1e-4 chance per *distinct* near-midpoint argument, against 63%
+before.
+
+## `f2xm1` and the stock handoff
+
+`f2xm1` is solved on paper -- correctly rounded, so the `fpatan` recipe applies
+directly -- but BFME never reaches it, so no emitter was written.
+
+Routing an awkward opcode to stock Rosetta instead looks attractive and does
+not work. `X87_STOCK_OPS=fsin,f2xm1,fyl2xp1` makes every block containing one
+of those fall back, and the result is that the harness records **every input as
+zero**: the x87 state is destroyed, not just the listed opcode's result. An
+earlier note in this file claimed the mechanism was sound and only needed
+`cache.invalidate()` on the None path. That was wrong, and testing it takes two
+minutes with `x87diff.exe` -- do that before believing it again.
+
+## Verifying a change
+
+`tools/x87check` in this repo.
+
+* `x87diff.exe` runs a spread of plausible game inputs. Run it under Wine with
+  the sidecar, run it again with `BFME_NO_X87=1` for ground truth, and compare
+  with `x87diff.py`. Roughly two minutes for 120000 cases.
+* `x87replay.exe` runs a list of inputs you choose rather than random ones,
+  reading `<op> <hex> [<hex>]` lines. This is how the near-midpoint probe above
+  was done, and it is the way to replay operands a real game session produced.
+* `x87mirror.py` mirrors each emitter **instruction for instruction**, fused
+  multiply-adds included, and scores it against a reference file.
+
+That last one matters more than it sounds. There were already models here that
+derived each algorithm and scored 100%; they were not enough. A model that
+reaches the same answer by slightly different arithmetic proves the algorithm,
+not the emitter. `fsin` was verified that way against 4000 samples, shipped,
+and then failed 2 in 20000 -- the model summed rounded products where the
+emitter uses fused multiply-adds. When a mirror scores 100% and the sidecar
+does not, the bug is in the emission; that distinction localised the `fpatan`
+argument-order bug in one step.
+
+## Traps worth keeping
+
+* `emit_and_imm` takes `Rd` third and `Rn` last -- the reverse of
+  `emit_logical_shifted_reg` right next to it. Every existing call passes the
+  same register for both, so nothing in the codebase reveals the order. Getting
+  it backwards put the quotient-sign mask where `sign(y)` belonged and flipped
+  `fpatan`'s quadrant on every negative `x`.
+* `ConstOff` indices are hand-counted double offsets into
+  `TranscendentalConstants`. A wrong one loads a neighbouring constant and
+  returns a plausible wrong answer with no error anywhere, so the patch pins
+  every one of them to its field with a `static_assert`.
+* Splitting a high-precision constant needs `Decimal(h)`, not
+  `Decimal(repr(h))`. The latter is the decimal text of the float rather than
+  its exact binary value, and it held the atan model at 74% with every failure
+  exactly 1 ulp -- which looks like a precision shortfall and is not.
+* The double-rounding magic is a plain `1.5 * 2^52`. An earlier attempt scaled
+  it by the exponent, which is wrong.
+* Real `fpatan` and `fyl2xp1` sites leave only **three** scratch GPRs and six
+  FPRs free. Both emitters park their sign decisions in the stack frame rather
+  than in registers, because the final rounding step needs two GPRs of its own.
+* `alloc_free_fpr` asserts rather than failing soft, so every exact path checks
+  `__builtin_popcount(free_fpr_mask)` before committing and falls back loudly.
