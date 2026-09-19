@@ -169,6 +169,26 @@ int main(int argc, char **argv) {
                          : "=m"(r) : "m"(a) : "st");
         printf("pidiv2 %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
     }
+
+    /* Constants reaching an add or a subtract, both operand orders. */
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "faddp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("piadd %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "fsubp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pisub %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
+    for (long i = 0; i < n; i++) {
+        double a = sample(), r;
+        __asm__ volatile("fldl %1\n\t" "fldpi\n\t" "fsubrp %%st,%%st(1)\n\t" "fstpl %0"
+                         : "=m"(r) : "m"(a) : "st");
+        printf("pisubr %016llX %016llX\n", double_to_bits(a), double_to_bits(r));
+    }
     fflush(stdout);
     return 0;
 }

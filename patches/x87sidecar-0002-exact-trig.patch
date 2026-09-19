@@ -107,7 +107,7 @@
      cfg.enable_fma_contract = env_truthy("X87_ENABLE_FMA_CONTRACT") ? 1 : 0;[m
      cfg.enable_fma_reduce = env_default_on("X87_ENABLE_FMA_REDUCE");[m
 [1mdiff --git a/rosetta_core/src/TranslatorX87Transcendental.cpp b/rosetta_core/src/TranslatorX87Transcendental.cpp[m
-[1mindex 1461ac9..75fb17d 100644[m
+[1mindex 1461ac9..fe5477a 100644[m
 [1m--- a/rosetta_core/src/TranslatorX87Transcendental.cpp[m
 [1m+++ b/rosetta_core/src/TranslatorX87Transcendental.cpp[m
 [36m@@ -3,11 +3,14 @@[m
@@ -162,7 +162,7 @@
  };[m
  [m
  static_assert(offsetof(rosetta_core::TranscendentalConstants, inv_pi) ==[m
-[36m@@ -297,8 +330,611 @@[m [mvoid emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,[m
+[36m@@ -297,8 +330,612 @@[m [mvoid emit_apply_qn_sign(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in,[m
  // here clobbered guest xmm0 and corrupted any loop accumulating across[m
  // the op.  Peak concurrent pool FPRs: 4 during reduction (Dx,Dn,Dr,Dtmp),[m
  // 7 during the polynomial (Dr,Dy + 5) — matches peak_live_fprs().[m
@@ -282,6 +282,7 @@
 [32m+[m[32m    free_gpr(a1, Xe);[m
 [32m+[m[32m    free_gpr(a1, Xb);[m
 [32m+[m[32m}[m
+[32m+[m
 [32m+[m
 [32m+[m[32mstatic int emit_x87_exact_trig(TranslationResult& a1, AssemblerBuffer& buf, int Dx, int Xconst,[m
 [32m+[m[32m                               TrigReduceMode mode) {[m
@@ -774,7 +775,7 @@
      // 1. Range reduction → Dr, Xqn.  Last read of Dx.[m
      const int Dn = alloc_free_fpr(a1);[m
      const int Xqn = alloc_free_gpr(a1);[m
-[36m@@ -410,6 +1046,116 @@[m [mint emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int[m
+[36m@@ -410,6 +1047,116 @@[m [mint emit_inline_fcos(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int[m
  // Returns the pool FPR holding 2^x - 1 (caller stores + frees it).  All[m
  // working registers come from the scratch pools; internal FPR pressure[m
  // peaks at 6 (step 10: Dx, Dp_a, Dscale, Dscalem1_a, Dscalem1_b, Dabs).[m
@@ -891,7 +892,7 @@
  int emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,[m
                        int Wd_tmp) {[m
      const int Xst_base = x87_get_st_base(a1);[m
-[36m@@ -425,6 +1171,22 @@[m [mint emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
+[36m@@ -425,6 +1172,22 @@[m [mint emit_inline_f2xm1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
      assert(consts_addr != 0 && "transcendental constants not installed");[m
      emit_movz_movk_abs64(buf, Xconst, consts_addr);[m
  [m
@@ -914,7 +915,7 @@
      // 3. Range reduction via shift trick: z = x + shift; n = z - shift; u = bits(z); r = x - n[m
      const int Dz_then_n = alloc_free_fpr(a1);[m
      const int Dshift = alloc_free_fpr(a1);[m
-[36m@@ -821,6 +1583,19 @@[m [mint emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
+[36m@@ -821,6 +1584,19 @@[m [mint emit_inline_fyl2x(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, in[m
  // polynomial peak).  Caller keeps ownership of Xconst.[m
  int emit_inline_fpatan_core(TranslationResult& a1, AssemblerBuffer& buf, int Dy_in, int Dx_in,[m
                              int Xconst) {[m
@@ -934,7 +935,7 @@
      // 1. sign_xy = (bits(x) ^ bits(y)) & 0x8000000000000000[m
      const int Xsign_xy = alloc_free_gpr(a1);[m
      {[m
-[36m@@ -1005,7 +1780,201 @@[m [mint emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
+[36m@@ -1005,7 +1781,201 @@[m [mint emit_inline_fpatan(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
  // ownership (frees it after its last read in step 4, before the step-6[m
  // peak-pressure window).  Caller keeps ownership of Xconst.  Does NOT[m
  // clear C0..C3; the wrapper does.[m
@@ -1136,7 +1137,7 @@
      // 1. q = round(x · 2/π) via FMA shift trick[m
      const int Dq = alloc_free_fpr(a1);[m
      {[m
-[36m@@ -1255,6 +2224,198 @@[m [mint emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
+[36m@@ -1255,6 +2225,198 @@[m [mint emit_inline_fprem1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, i[m
      return Dq;[m
  }[m
  [m
@@ -1335,7 +1336,7 @@
  int emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase, int Wd_top,[m
                          int Wd_tmp) {[m
      // x86 fyl2xp1: ST(1) := ST(1) * log2(ST(0) + 1); pop.  x87 spec[m
-[36m@@ -1287,6 +2448,27 @@[m [mint emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,[m
+[36m@@ -1287,6 +2449,27 @@[m [mint emit_inline_fyl2xp1(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,[m
      const int Dy = alloc_free_fpr(a1);[m
      emit_load_st(buf, Xbase, Wd_top, depth_st1, Wd_tmp, Dy, Xst_base);[m
  [m
@@ -1363,6 +1364,217 @@
      // Dx := Dx + 1.0   (in-place; the "+1" of fyl2xp1).[m
      {[m
          const int Done = alloc_free_fpr(a1);[m
+[1mdiff --git a/rosetta_core/src/X87IRLower.cpp b/rosetta_core/src/X87IRLower.cpp[m
+[1mindex 2b37a29..ff76b37 100644[m
+[1m--- a/rosetta_core/src/X87IRLower.cpp[m
+[1m+++ b/rosetta_core/src/X87IRLower.cpp[m
+[36m@@ -19,6 +19,70 @@[m
+ #include "rosetta_core/X87Cache.h"[m
+ #include "rosetta_core/X87IR.h"[m
+ [m
+[32m+[m[32m// ── X87_EXACT: constant loads carry more mantissa than a double holds ───────[m
+[32m+[m[32m//[m
+[32m+[m[32m// FLDPI and friends load a 64-bit mantissa on real x87. x87sidecar stores every[m
+[32m+[m[32m// x87 register as a double, so eleven bits are gone by the time anything reads[m
+[32m+[m[32m// the register, and rounding the result to 53 bits afterwards does not hide it:[m
+[32m+[m[32m// multiplying by pi disagrees with real x87 on about a quarter of inputs.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Where the IR shows a constant feeding arithmetic directly -- which is how the[m
+[32m+[m[32m// game's exp/pow does it, "fld x; fldl2e; fmulp" -- the missing bits can be[m
+[32m+[m[32m// carried explicitly. The sequences below form the exact result against the[m
+[32m+[m[32m// full 64-bit constant and round once, which is what x87 does from its 80-bit[m
+[32m+[m[32m// register.[m
+[32m+[m[32m//[m
+[32m+[m[32m// Returns the low half's bits, or 0 for anything a double already represents.[m
+[32m+[m[32mstatic auto x87e_const_low_bits(std::uint64_t hi_bits) -> std::uint64_t {[m
+[32m+[m[32m    switch (hi_bits) {[m
+[32m+[m[32m        case 0x400921FB54442D18ULL:  // pi[m
+[32m+[m[32m            return 0x3CA1A80000000000ULL;[m
+[32m+[m[32m        case 0x3FE62E42FEFA39EFULL:  // ln 2[m
+[32m+[m[32m            return 0x3C7AC00000000000ULL;[m
+[32m+[m[32m        case 0x3FF71547652B82FEULL:  // log2 e[m
+[32m+[m[32m            return 0x3C77800000000000ULL;[m
+[32m+[m[32m        case 0x3FD34413509F79FFULL:  // log10 2[m
+[32m+[m[32m            return 0xBC49C00000000000ULL;[m
+[32m+[m[32m        case 0x400A934F0979A371ULL:  // log2 10[m
+[32m+[m[32m            return 0x3CA7F00000000000ULL;[m
+[32m+[m[32m        default:[m
+[32m+[m[32m            return 0;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic auto x87e_exact_on() -> bool {[m
+[32m+[m[32m    return g_rosetta_config != nullptr && g_rosetta_config->x87_exact != 0;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m// Which input of a binary node is a constant whose double form lost bits.[m
+[32m+[m[32m// Returns -1 when neither is, which is the overwhelmingly common case and[m
+[32m+[m[32m// leaves the fast path untouched.[m
+[32m+[m[32mstruct X87eConstOperand {[m
+[32m+[m[32m    int which = -1;[m
+[32m+[m[32m    std::uint64_t lo = 0;[m
+[32m+[m[32m};[m
+[32m+[m[32mtemplate <typename CtxT, typename NodeT>[m
+[32m+[m[32mstatic auto x87e_find_lossy_const(const CtxT& ctx, const NodeT& n) -> X87eConstOperand {[m
+[32m+[m[32m    if (!x87e_exact_on()) {[m
+[32m+[m[32m        return {};[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (int k = 0; k < 2; ++k) {[m
+[32m+[m[32m        const auto in = n.inputs[k];[m
+[32m+[m[32m        if (in < 0) {[m
+[32m+[m[32m            continue;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        const auto& src = ctx.nodes[in];[m
+[32m+[m[32m        if (src.op != X87IR::Op::ConstF64) {[m
+[32m+[m[32m            continue;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        const std::uint64_t lo = x87e_const_low_bits(src.imm_bits);[m
+[32m+[m[32m        if (lo != 0) {[m
+[32m+[m[32m            return {k, lo};[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m    return {};[m
+[32m+[m[32m}[m
+[32m+[m
+ // Internal helpers from TranslatorX87Internal.hpp that we need.[m
+ namespace TranslatorX87 {[m
+ inline auto x87_begin(TranslationResult& a1, AssemblerBuffer& buf) -> std::pair<int, int> {[m
+[36m@@ -724,7 +788,30 @@[m [mvoid lower(Context& ctx, TranslationResult* result) {[m
+                     Dd = alloc_free_fpr(*result);[m
+                 }[m
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);[m
+[31m-                emit_fadd_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                const auto kc = x87e_find_lossy_const(ctx, n);[m
+[32m+[m[32m                if (kc.which >= 0 && __builtin_popcount(result->free_fpr_mask) >= 4) {[m
+[32m+[m[32m                    const int Dc = (kc.which == 0) ? Dn : Dm;[m
+[32m+[m[32m                    const int Dx = (kc.which == 0) ? Dm : Dn;[m
+[32m+[m[32m                    const int Dlo = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Dt = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Da = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Db = alloc_free_fpr(*result);[m
+[32m+[m[32m                    emit_f64_const(buf, Dlo, kc.lo, Wd_tmp);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dt, Dx, Dc);   // two_sum, then fold in the low half[m
+[32m+[m[32m                    emit_fsub_f64(buf, Da, Dt, Dx);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Db, Dt, Da);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Db, Dx, Db);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Da, Dc, Da);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Da, Da, Db);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Da, Da, Dlo);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dd, Dt, Da);[m
+[32m+[m[32m                    free_fpr(*result, Db);[m
+[32m+[m[32m                    free_fpr(*result, Da);[m
+[32m+[m[32m                    free_fpr(*result, Dt);[m
+[32m+[m[32m                    free_fpr(*result, Dlo);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                }[m
+                 break;[m
+             }[m
+             case Op::FSub: {[m
+[36m@@ -735,7 +822,44 @@[m [mvoid lower(Context& ctx, TranslationResult* result) {[m
+                     Dd = alloc_free_fpr(*result);[m
+                 }[m
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);[m
+[31m-                emit_fsub_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                const auto kc = x87e_find_lossy_const(ctx, n);[m
+[32m+[m[32m                if (kc.which >= 0 && __builtin_popcount(result->free_fpr_mask) >= 5) {[m
+[32m+[m[32m                    // Turn both forms into an addition: x - C is x + (-C), and[m
+[32m+[m[32m                    // C - x is (-x) + C.[m
+[32m+[m[32m                    const int Dlo = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Dt = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Da = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Db = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Dg = alloc_free_fpr(*result);[m
+[32m+[m[32m                    emit_f64_const(buf, Dlo, kc.lo, Wd_tmp);[m
+[32m+[m[32m                    int Dc;[m
+[32m+[m[32m                    int Dx;[m
+[32m+[m[32m                    if (kc.which == 1) {[m
+[32m+[m[32m                        emit_fneg_f64(buf, Dg, Dm);[m
+[32m+[m[32m                        emit_fneg_f64(buf, Dlo, Dlo);[m
+[32m+[m[32m                        Dc = Dg;[m
+[32m+[m[32m                        Dx = Dn;[m
+[32m+[m[32m                    } else {[m
+[32m+[m[32m                        emit_fneg_f64(buf, Dg, Dm);[m
+[32m+[m[32m                        Dc = Dn;[m
+[32m+[m[32m                        Dx = Dg;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dt, Dx, Dc);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Da, Dt, Dx);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Db, Dt, Da);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Db, Dx, Db);[m
+[32m+[m[32m                    emit_fsub_f64(buf, Da, Dc, Da);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Da, Da, Db);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Da, Da, Dlo);[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dd, Dt, Da);[m
+[32m+[m[32m                    free_fpr(*result, Dg);[m
+[32m+[m[32m                    free_fpr(*result, Db);[m
+[32m+[m[32m                    free_fpr(*result, Da);[m
+[32m+[m[32m                    free_fpr(*result, Dt);[m
+[32m+[m[32m                    free_fpr(*result, Dlo);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    emit_fsub_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                }[m
+                 break;[m
+             }[m
+             case Op::FMul: {[m
+[36m@@ -746,7 +870,24 @@[m [mvoid lower(Context& ctx, TranslationResult* result) {[m
+                     Dd = alloc_free_fpr(*result);[m
+                 }[m
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);[m
+[31m-                emit_fmul_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                const auto kc = x87e_find_lossy_const(ctx, n);[m
+[32m+[m[32m                if (kc.which >= 0 && __builtin_popcount(result->free_fpr_mask) >= 3) {[m
+[32m+[m[32m                    const int Dc = (kc.which == 0) ? Dn : Dm;   // the constant[m
+[32m+[m[32m                    const int Dx = (kc.which == 0) ? Dm : Dn;   // the other operand[m
+[32m+[m[32m                    const int Dlo = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Dt = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Der = alloc_free_fpr(*result);[m
+[32m+[m[32m                    emit_f64_const(buf, Dlo, kc.lo, Wd_tmp);[m
+[32m+[m[32m                    emit_fmul_f64(buf, Dt, Dx, Dc);[m
+[32m+[m[32m                    emit_fnmsub_f64(buf, Der, Dx, Dc, Dt);   // exact error of that product[m
+[32m+[m[32m                    emit_fmadd_f64(buf, Der, Dx, Dlo, Der);  // + x * lo[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dd, Dt, Der);[m
+[32m+[m[32m                    free_fpr(*result, Der);[m
+[32m+[m[32m                    free_fpr(*result, Dt);[m
+[32m+[m[32m                    free_fpr(*result, Dlo);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    emit_fmul_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                }[m
+                 break;[m
+             }[m
+             case Op::FDiv: {[m
+[36m@@ -757,7 +898,30 @@[m [mvoid lower(Context& ctx, TranslationResult* result) {[m
+                     Dd = alloc_free_fpr(*result);[m
+                 }[m
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);[m
+[31m-                emit_fdiv_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                const auto kc = x87e_find_lossy_const(ctx, n);[m
+[32m+[m[32m                if (kc.which >= 0 && __builtin_popcount(result->free_fpr_mask) >= 3) {[m
+[32m+[m[32m                    const int Dlo = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Dt = alloc_free_fpr(*result);[m
+[32m+[m[32m                    const int Der = alloc_free_fpr(*result);[m
+[32m+[m[32m                    emit_f64_const(buf, Dlo, kc.lo, Wd_tmp);[m
+[32m+[m[32m                    if (kc.which == 1) {           // x / C[m
+[32m+[m[32m                        emit_fdiv_f64(buf, Dt, Dn, Dm);[m
+[32m+[m[32m                        emit_fmsub_f64(buf, Der, Dt, Dm, Dn);   // x - q*hi[m
+[32m+[m[32m                        emit_fmsub_f64(buf, Der, Dt, Dlo, Der);  //   - q*lo[m
+[32m+[m[32m                        emit_fdiv_f64(buf, Der, Der, Dm);[m
+[32m+[m[32m                    } else {                       // C / x[m
+[32m+[m[32m                        emit_fdiv_f64(buf, Dt, Dn, Dm);[m
+[32m+[m[32m                        emit_fmsub_f64(buf, Der, Dt, Dm, Dn);   // hi - q*x[m
+[32m+[m[32m                        emit_fadd_f64(buf, Der, Der, Dlo);[m
+[32m+[m[32m                        emit_fdiv_f64(buf, Der, Der, Dm);[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                    emit_fadd_f64(buf, Dd, Dt, Der);[m
+[32m+[m[32m                    free_fpr(*result, Der);[m
+[32m+[m[32m                    free_fpr(*result, Dt);[m
+[32m+[m[32m                    free_fpr(*result, Dlo);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    emit_fdiv_f64(buf, Dd, Dn, Dm);[m
+[32m+[m[32m                }[m
+                 break;[m
+             }[m
+ [m
 [1mdiff --git a/rosetta_loader/src/main.cpp b/rosetta_loader/src/main.cpp[m
 [1mindex c526c02..76fae67 100644[m
 [1m--- a/rosetta_loader/src/main.cpp[m
