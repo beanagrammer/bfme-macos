@@ -1,0 +1,32 @@
+diff --git a/rosetta_loader/src/x87_trace.cpp b/rosetta_loader/src/x87_trace.cpp
+index a590317..811c2ed 100644
+--- a/rosetta_loader/src/x87_trace.cpp
++++ b/rosetta_loader/src/x87_trace.cpp
+@@ -34,7 +34,7 @@ struct TraceState {
+ TraceState trace;
+ 
+ uint64_t acquire(uint64_t& value) {
+-    return std::atomic_ref<uint64_t>(value).load(std::memory_order_acquire);
++    return __atomic_load_n(&value, __ATOMIC_ACQUIRE);
+ }
+ 
+ void writeTrace() {
+@@ -49,8 +49,7 @@ void writeTrace() {
+     for (size_t i = 0; i < x87trace::kCount; ++i) {
+         // Take the producer's same nonblocking lock. This avoids relying
+         // on speculative/torn memcpy reads while an in-flight writer finishes.
+-        auto lock = std::atomic_ref<uint64_t>(source[i].locked);
+-        if (lock.fetch_or(1, std::memory_order_acquire))
++        if (__atomic_fetch_or(&source[i].locked, 1, __ATOMIC_ACQUIRE))
+             continue;
+         const uint64_t sequence = source[i].sequence;
+         if (sequence > floor && sequence <= next &&
+@@ -59,7 +58,7 @@ void writeTrace() {
+             records[i].locked = 0;
+             ++valid;
+         }
+-        lock.store(0, std::memory_order_release);
++        __atomic_store_n(&source[i].locked, 0, __ATOMIC_RELEASE);
+     }
+     x87trace::FileHeader header{
+         .hash = trace.hash,

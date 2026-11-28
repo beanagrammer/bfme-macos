@@ -1,3 +1,0 @@
-# URL of the Wine runtime bundle, one line, no quotes.
-# install.sh downloads this and verifies it against the .sha256 in dist/.
-https://github.com/beanagrammer/bfme-macos/releases/download/wine-11.17/bfme-wine-11.17-arm64.tar.zst

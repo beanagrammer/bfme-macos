@@ -1,130 +1,84 @@
 # BFME on macOS
 
-The Battle for Middle-earth 1 (patch 2.22) running under Wine on Apple Silicon,
-fast enough to play and passing the BFME Online Arena's connection test, so
-ranked multiplayer works.
-
-Measured on an M2 Max, macOS 27, 1728x1117 display:
-
-| | |
-|---|---|
-| Graphics | UltraHigh, 2560x1440 |
-| Skirmish load | 19.3 s |
-| In-game frame rate | 38.3 fps (the engine's cap) |
-| Arena connection test | 11/11 passes, including from the packaged build |
-| Display | fullscreen with a black letterbox, macOS resolution never changed |
+The Battle for Middle-earth 1 on Apple Silicon Macs, with the BFME Online Arena
+for ranked play on https://bfmeladder.com. Online matches against Windows players
+stay in sync, and the Arena's system test passes.
 
 ## Install
 
+Open Terminal and paste:
+
 ```sh
-git clone https://github.com/beanagrammer/bfme-macos.git
-cd bfme-macos
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/beanagrammer/bfme-macos/main/install.sh | zsh
 ```
 
-That downloads a patched Wine (97 MB), creates a prefix, runs the official
-All in One Launcher installer inside it, and puts three apps in `~/Applications`:
+The installer downloads a patched Wine (80 MB), then the All in One Launcher's
+installer from bfmeladder.com, whose window you follow as on Windows. When it
+finishes, three apps are in Launchpad:
 
-| | |
+| App | Use it for |
 |---|---|
-| **BFME Launcher** | install and patch the game, mods, maps — open this first |
+| **BFME Launcher** | install BFME 1 and patch 2.22, mods and maps. Open this first. |
 | **BFME Arena** | ranked multiplayer |
 | **BFME Solo** | skirmish and campaign |
 
-Everything lives in `~/Library/Application Support/bfme-macos`. Nothing is
-installed system-wide and your display settings are never changed. To remove it,
-delete that folder and the three apps.
+You need an Apple Silicon Mac and your own copy of BFME 1; the launcher installs
+the patches and the Arena, not the game itself. If Rosetta 2 is missing, the
+installer asks Apple to install it, which may ask for your password once. The
+first online game shows macOS's "accept incoming network connections" prompt
+for `wineserver`; click Allow.
 
-Command line equivalent, if you prefer:
+## What gets installed
 
-```sh
-bfme launcher | arena | play | doctor
-```
+Everything lives in `~/Library/Application Support/bfme-macos`: Wine, the game,
+its settings and your Arena login. The apps go in `/Applications`, or in
+`~/Applications` if you cannot write to `/Applications`. Nothing uses `sudo`,
+nothing is installed system-wide, and other Wine installs (CrossOver, Whisky,
+Homebrew) are not touched. Your display resolution is never changed.
 
-`bfme doctor` prints what it found and what is missing — start there if something
-looks wrong.
+Running the install line again updates an existing install and keeps the game
+and your login.
 
-### Requirements
-
-- Apple Silicon Mac with Rosetta 2 (`softwareupdate --install-rosetta --agree-to-license`)
-- A legitimate copy of BFME 1. The launcher installs patch 2.22 and the Arena;
-  it does not provide the game itself.
-
-Nothing here redistributes EA's game or the All in One Launcher — the installer
-fetches the launcher from bfmeladder.com, the same place its Windows users get it.
-
-## Why it needs any of this
-
-Three problems had to be solved, and each has a patch in [`patches/`](patches/README.md):
-
-1. **Launches failed about 60% of the time.** Rosetta mis-executes the far
-   indirect jump Wine's WoW64 layer uses to switch between 32- and 64-bit mode.
-   Patch 0001 replaces it with sequences Rosetta gets right. 4/10 → 10/10.
-
-2. **A skirmish took eight minutes to load.** Rosetta emulates x87 floating point
-   in software at roughly 1/35th speed, and BFME is a 2004 game built on x87.
-   Patch 0002 routes those instructions through x87sidecar, which JITs them to
-   ARM64. 470 s → 19 s, and 20 fps → 38 fps.
-
-3. **The game was either cut off or unplayable online.** The Arena drives the
-   game by sending absolute screen coordinates over a named pipe — `inputMove`,
-   `inputClick` and `getPixelColor` at constants like `2415,1357` — which are
-   compile-time constants for a 2560x1440 game at `0,0`. So the resolution cannot
-   change, and a 2560x1440 window does not fit a 1728x1117 screen. Patch 0003
-   lets Wine scale a virtual desktop by an arbitrary factor and stops Cocoa
-   pushing the window below the menu bar (which shifted every coordinate down and
-   made the Arena click empty space).
-
-[`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) has the details, including the
-Arena's game-side protocol.
-
-## Building Wine yourself
-
-The release bundle is built from Wine 11.17 with the three patches in
-[`patches/`](patches/README.md):
+## Uninstall
 
 ```sh
-git clone https://gitlab.winehq.org/wine/wine.git
-cd wine && git checkout wine-11.17
-for p in ../patches/*.patch; do git apply "$p"; done
-cd .. && mkdir build-wine && cd build-wine
-../wine/configure --build=x86_64-apple-darwin --enable-archs=i386,x86_64 \
-  --disable-tests --without-x --without-wayland --without-gstreamer \
-  --without-gettext --without-krb5 --without-gssapi --without-netapi \
-  --without-cups --without-pcap --without-pcsclite --without-dbus \
-  --without-alsa --without-oss --without-capi --without-gphoto --without-sane \
-  --without-usb --without-udev --without-v4l2 --without-inotify \
-  --without-opengl --with-mingw --with-vulkan --with-coreaudio \
-  --with-freetype --with-gnutls --with-sdl
-make -j8
-cd .. && ./dist/package-wine.sh
+curl -fsSL https://raw.githubusercontent.com/beanagrammer/bfme-macos/main/uninstall.sh | zsh
 ```
 
-You also need the x86_64 support libraries (freetype, gnutls, MoltenVK, SDL) in
-`deps-x86_64/lib`. [`dist/RELEASING.md`](dist/RELEASING.md) covers publishing the
-result.
+This removes the apps and `~/Library/Application Support/bfme-macos`, including
+the installed game.
 
-Never wrap the Wine wrapper in `nohup`: that is SIP-protected and strips
-`DYLD_LIBRARY_PATH`, after which WPF applications crash in font code.
+## Troubleshooting
 
-## Layout
+`~/Library/Application\ Support/bfme-macos/app/bfme doctor` checks the install,
+and each app writes a log to `~/Library/Application Support/bfme-macos/logs`.
 
-```
-install.sh           one-time setup
-bfme                 the CLI everything else goes through
-bfme-config.sh       locating Wine and the prefix, plus the display configuration
-dist/                packaging the redistributable Wine bundle, and how to release it
-patches/             the three Wine patches, with what each fixes and why
-docs/                findings, including the Arena's game-side protocol
-tools/               backdrop (fills the letterbox) and diagnostics; tools/archive/ is history
-config/              GameLOD override for lower-end machines
-```
+- **Loads take minutes.** `bfme doctor` measures the x87 JIT; if it reports it
+  not working, reinstall.
+- **"texture code CHANGED" in `bfme doctor`.** The ladder shipped a new
+  `lotrbfme.exe`. Everything works, loads are slower until this repo updates
+  `config/texture-ranges.txt`. Please open an issue.
+- **LAN games show no other players.** macOS does not give these apps Local
+  Network access. Online play through the Arena is not affected.
 
-`wine/`, `build-wine/`, `deps-x86_64/`, the game installers and the release
-tarball are not in git — they are large third-party or generated artifacts.
+## How it works
+
+The game needs three things Wine on macOS does not do out of the box: a fix for
+Rosetta mis-running Wine's 32/64-bit mode switch, a JIT for the game's x87
+floating point (Rosetta emulates it about 35x slower), and a fixed 2560x1440
+screen for the Arena's automated clicks. Staying in sync with Windows players
+also needs that JIT to match x87 bit for bit. `docs/HOW-IT-WORKS.md` has the
+details and measurements, `patches/README.md` the patches.
+
+| Repo | |
+|---|---|
+| `install.sh`, `uninstall.sh` | what the lines above run |
+| `bfme`, `bfme-config.sh` | what the apps run |
+| `config/` | texture-code address ranges for `lotrbfme.exe`, and the script that makes them |
+| `patches/` | the Wine and x87sidecar patches the release is built from |
+| `helpers/` | sources of the small helpers in the release |
+| `dist/` | building and publishing a release |
 
 ## Licence
 
-GPL-3.0-or-later — see [`LICENSE`](LICENSE). The Wine patches derive from Wine
-(LGPL-2.1-or-later) and the release bundle ships a compiled Wine under Wine's own
-licence; [`NOTICE`](NOTICE) records what that requires.
+GPL-3.0-or-later; see `LICENSE` and `NOTICE`.

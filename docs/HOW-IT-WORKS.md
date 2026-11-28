@@ -19,11 +19,11 @@ Commands seen on the wire (`<command>\n<space separated args>`):
 | Command | Reply |
 |---|---|
 | `getViewportSize` | `2560 1440`, or `0 0` before the first frame |
-| `inputMove x y` | `OK` — moves the in-game pointer |
+| `inputMove x y` | `OK`, moves the in-game pointer |
 | `inputClick x y` | `OK` |
-| `inputSetLock 1` | `OK` — `ClipCursor` around the game |
+| `inputSetLock 1` | `OK`, `ClipCursor` around the game |
 | `getPixelColor x y` | `R G B` |
-| `updateOverlayMarkup ...` | `OK` — the `SYSTEM TEST` overlay |
+| `updateOverlayMarkup ...` | `OK`, the `SYSTEM TEST` overlay |
 | `getNetworkStats` | `peersKnown=…;fps=…;…` |
 | errors | anything starting with `ERR_` (`ERR_NOT_ARMED`, `ERR_BAD_COMMAND`, `ERR_COMMAND_UNKNOWN`) |
 
@@ -42,14 +42,14 @@ It hovers and waits for the highlight, then clicks:
 ```
 inputMove 700 1357   -> OK
 getPixelColor 700 1357 -> 0 0 0 … 41 13 6   (the button fading in)
-getPixelColor 700 1357 -> 244 234 219       (hover highlight — now it clicks)
+getPixelColor 700 1357 -> 244 234 219       (hover highlight, now it clicks)
 inputClick 700 1357
 ```
 
 If the pointer never actually arrives, the pixel stops at `41 13 6` and the whole
 launch times out with `TaskCanceledException: A task was canceled` out of
 `BfmeClient.LaunchGame` → `WaitWhile`. That message means "a 30 s poll expired",
-nothing more specific — it is the same error for a missing overlay, a dead pipe
+nothing more specific. It is the same error for a missing overlay, a dead pipe
 and a mis-aimed pointer.
 
 ## Why the window position was the whole problem
@@ -69,7 +69,7 @@ That single fact explains every configuration that failed:
 | 1728x1080, no Retina | 1728x1117 | `0,33` | fails |
 | 2560x1440, Retina 1.48, `ConstrainWindows=N` | 1728x1117 | `0,0` | **passes** |
 
-Pinning the window back to `0,0` with `SetWindowPos` is not enough — Cocoa keeps
+Pinning the window back to `0,0` with `SetWindowPos` is not enough: Cocoa keeps
 its own idea of where the frame is, and the pointer still lands offset. It has to
 be fixed in the driver.
 
@@ -78,117 +78,25 @@ at `0,66`:
 
 ```
 hover 700,1357 -> 41 13 6        (nothing)
-hover 700,1423 -> 230 179 106    (highlight — exactly +66)
+hover 700,1423 -> 230 179 106    (highlight, exactly +66)
 ```
 
 ## Display geometry
 
-The game must render 2560x1440 for the Arena, so `bfme-config.sh` picks
+The game must render 2560x1440 for the Arena. With Wine's Retina mode at two
+Win32 pixels per point, that is a 1280x720-point window, and the macOS display
+mode is never changed. The Wine virtual desktop is the whole screen at the same
+scale (3456x2234 on a 1728x1117-point screen), so the strip beside the 16:9 game
+is Wine's black desktop rather than a hole showing what is behind it.
 
-```
-scale = max(2560 / screen_width_points, 1440 / screen_height_points, 1)
-```
+A fractional scale would fill the screen, and breaks clicking: macOS offers a GL
+window either 1x or the display's full backing scale, so with a fraction the
+window's geometry follows the fraction while its contents are drawn at 2, and
+every click lands at `scale/2` of where you aimed.
 
-which makes the game as large as it can be while still fitting. On a 1728x1117
-screen that is 1.481481 → 1728x972 points: full width, with 145 points left over
-at the bottom because a 16:9 game cannot fill a 1.547 screen. On a 16:9 display
-it fills exactly and there is nothing left over.
-
-Two things deal with the leftover strip:
-
-- The **virtual desktop** is sized to the whole screen (2560x1655 here), not to
-  the game. The game still sits at 0,0 at exactly 2560x1440, which is what the
-  Arena requires. Changing the desktop size only takes effect after wineserver
-  restarts, so `bfme_configure_wine` notices the change and restarts it.
-- `tools/backdrop` paints the strip black. Wine draws a Cocoa window per top-level
-  window rather than one window for the whole desktop, so the desktop being
-  larger does not by itself produce a black border — without the backdrop the
-  strip is a hole showing whatever is behind. The helper sits at
-  `NSWindow.Level.statusBar` (25): above the menu bar (24) and every ordinary
-  window, below the level Wine gives a fullscreen window (27). It paints only
-  while the game runs *and* Wine is frontmost, so Cmd-Tab does not leave a black
-  sheet over the machine, and it exits by itself 20 s after the game is gone.
-  `BFME_NO_BACKDROP=1` turns it off.
-
-## Performance
-
-- Rosetta's x87 emulation is the wall — roughly 35x slower than its integer and
-  SSE2 paths. x87sidecar is what makes the game playable; nothing in Wine's own
-  configuration comes close.
-- Frame rate is capped by the engine at ~38 fps, and that cap is reached at
-  UltraHigh/2560x1440, so there is no reason to lower settings.
-- `StaticGameLOD = Low` is not a valid value for this engine and makes it re-run
-  its CPU benchmark on every boot (103 s to first frame instead of 18 s). Use
-  `UltraHigh`, or the override in `config/gamelod-fastload.ini` on a slower
-  machine.
-- Do not kill `wineserver` between runs; a cold start costs about 90 s.
-
-## Measurement traps
-
-Every one of these produced a wrong number at some point:
-
-- Screenshotting a screen *region* rather than the game window by `CGWindowID`
-  captures the desktop, the terminal, or a stale window.
-- The game window looks black to per-window capture until wined3d has actually
-  presented frames; wait for `first frame presented` in `arenaapilog.txt`.
-- Perl's `time()` is integer seconds. Use `-MTime::HiRes=time` or a 9.58 s load
-  reads as 10 s.
-- `make dlls/winemac.drv/winemac.drv.so` silently builds nothing. The real target
-  is `dlls/winemac.drv/winemac.so`.
-- Leaked `wintool pin` / `winwatch` polling loops accumulate across runs and slow
-  the whole machine down. They take a duration argument; use it.
-
-## Why the scale is 2 and not a fraction
-
-A fractional `RetinaScale` makes the game fill the screen, and **breaks clicking**.
-
-macOS offers a GL-backed window either 1x or the display's full backing scale --
-`setWantsBestResolutionOpenGLSurface:` is a BOOL, with no fractional option. Wine
-draws these windows at that scale whatever `RetinaScale` says, so with a fraction
-the window's *geometry* is sized by the fraction while its *contents* are drawn at
-2. Two consequences, the second serious:
-
-- part of the window is never painted (content covers `scale/2` of it), and
-- every mouse click lands in the wrong place. Wine maps a click from Cocoa points
-  to Win32 pixels by the fraction, but the pixel under the cursor is at 2, so the
-  click registers at `scale/2` of where you aimed -- correct at the top-left and
-  increasingly wrong toward the bottom-right.
-
-That is not something the driver can paper over, so the default scale is 2:
-geometry and contents use the same factor and cannot disagree. The game is then
-shown at 1280x720 points rather than filling the screen.
-
-`BFME_FRACTIONAL_SCALE=1` restores the fullscreen game and the broken clicks. It
-is only useful for looking at the game, not for playing through the Arena.
-
-The other half of this is that these windows are *not* drawn through the GDI
-surface path -- instrumenting `WineContentView.updateLayer` produced no output for
-the Arena at all, which is what identified OpenGL as the path that matters.
-
-## Earlier note: GDI windows under a fractional RetinaScale
-
-`RetinaScale` works for the game, which renders through D3D/Metal. It does **not**
-fully work for a plain GDI window such as the Arena: the window's *geometry* uses
-the configured scale, but its surface is still drawn at the display's own backing
-scale factor (2 on a Retina Mac). The window is therefore sized for 1.481 px per
-point while its contents are painted at 2, so the content covers `1.481/2 = 74%`
-of the window and the remaining right and bottom edges are never painted.
-
-Measured on a 1500x1000 window: 1008x685 points on screen, 749x497 points painted.
-
-Converting every hardcoded factor in `cocoa_window.m` is necessary but not
-sufficient — nine sites (`contentsScale` on the host, content-view, mask and
-offscreen layers; `rasterizationScale`; the two `setRetinaMode:` geometry
-rescales; the mouse-delta scale; the cursor clip rect) were converted and the
-border remains. Pinning `layer.contentsScale` in `updateLayer` at the point the
-crop is computed does not help either, so the assumption lives somewhere further
-down in how the surface itself is sized. Not yet isolated.
-
-**Consequence:** the game is genuinely fullscreen; the Arena's launcher window has
-an unpainted border. If that matters more to you than a fullscreen game, set
-`RetinaScale` to `2` — everything is then consistent and the Arena paints
-correctly, at the cost of the game being 1280x720 points instead of filling the
-screen.
+`ConstrainWindows=N` puts every window exactly where Win32 says. Win32 opens the
+Arena at 0,0, under the menu bar, so `bfme` centres it once it appears. The game
+stays at 0,0 because the Arena's coordinates assume it.
 
 ## The Arena's own window
 
@@ -196,48 +104,61 @@ The Arena's launcher/lobby window is separate from the game and has its own
 limit: its WPF content lays out to at most about 1920x1200 window pixels. Past
 that the window grows and the content does not, leaving blank area inside the
 window. Resizing it from outside while it is running also leaves the layout
-half-updated — duplicated bars, stale strips — because WPF does not fully
+half-updated (duplicated bars, stale strips) because WPF does not fully
 re-run its layout for an external `SetWindowPos`.
 
 So on a large virtual desktop the Arena is a window, not fullscreen, and that is
 the Arena's behaviour rather than something the driver or the launcher can fix.
-`BFME_ARENA_FULL=1` resizes it to that limit anyway (about 75% of the screen
-here instead of 58%) if you would rather have the size than the clean layout.
-
 None of this affects the game: the Arena drives it with absolute screen
 coordinates for the game window, which are independent of the Arena's own size.
 
-## Window placement, and why the backdrop is conditional
+## Performance and online play
 
-`ConstrainWindows=N` puts every window exactly where Win32 says. Win32 opens both
-the game and the Arena at 0,0, which on macOS is underneath the menu bar — so the
-Arena's title bar is unreachable and you cannot drag it. The game has to stay at
-0,0 because the Arena's coordinates assume it; the Arena's own window does not, so
-`bfme_place_arena` centres it once it appears (`BFME_NO_PLACE_ARENA=1` to skip).
+BFME is a 2004 x87 floating-point program. Rosetta emulates x87 in software at
+about 1/35th of its integer speed, so a skirmish took eight minutes to load.
+[x87sidecar](https://github.com/athei/x87sidecar) JITs x87 to ARM64 instead.
 
-The game's top ~33 points are still under the menu bar. Raising it would need the
-fullscreen window level, and `updateFullscreen` is never called for that window —
-instrumenting it produced no output at all — so the level cannot be set from
-there. Not solved.
+BFME is a lockstep game: every machine runs the whole simulation and only orders
+cross the network, so every floating-point result must be bit-identical to a
+Windows PC or the match goes out of sync. Measured against an x86 Linux client
+over LAN, stock x87sidecar desyncs within a minute, for two reasons:
 
-`tools/backdrop` is **only** started when `BFME_FRACTIONAL_SCALE=1`. It paints the
-screen black at status window level, which is above a normal window: at the
-default scale the game is a 1280x720 window at normal level and the backdrop
-covers it completely, giving a black screen instead of a game. It is only correct
-when the game is at the fullscreen window level, which only happens under the
-fractional scale.
+1. **Precision control.** The game's `setFPMode` sets the x87 to 24-bit
+   precision every logic tick. x87sidecar ignored the precision field and
+   computed in double: 21% of multiply-adds and 33% of dot products differed.
+   `patches/x87sidecar-0001` rounds every FADD/FSUB/FMUL/FDIV/FSQRT result to 24
+   bits when the live control word says so (bit-exact on 30M test cases).
+2. **Transcendentals.** The JIT's sin/cos/tan/atan/fprem are within an ulp but
+   not x87's exact answer, and return +0 where x87 returns -0.
+   `X87_STOCK_OPS` hands the blocks containing them to Rosetta's own exact
+   emulation. That works from x87sidecar v1.9.1 (it corrupts the x87 stack in
+   v1.6.0).
+
+Both cost load time, almost all of it in one place: about 98% of a load's CPU
+goes to the D3DX texture encoder statically linked into `lotrbfme.exe`
+(`EncodeDXT1`, `OptimizeRGB`), which re-compresses textures on every load. Its
+output is only pixels, which no peer checks, so `X87_INEXACT_RANGES` runs those
+addresses on the fast path. `config/texture-ranges.txt` lists them (made by
+`config/mkregion.py` from Open-BFME's function map) with a hash of their bytes;
+`bfme` uses them only if the installed exe still has those bytes.
+
+| UltraHigh skirmish load, M2 Max | load | fps | LAN vs x86 |
+|---|---|---|---|
+| x87sidecar 1.6.0 | 29 s | 37 | desync < 1 min |
+| v1.9.1 + precision + stock ops | 45 s | 35 | in sync |
+| same + texture ranges (this release) | 26-30 s | 38 | in sync (96/96, 88/88 CRCs) |
+| x86 Linux, for reference | 14 s | 38.5 | |
+
+The frame rate is the engine's cap.
 
 ## Two ways the x87 JIT silently stops working
 
 The sidecar's hook lives in **one process image**. Anything that replaces that
-image, or stops a process wrapping itself, drops the JIT — and nothing reports it.
+image, or stops a process wrapping itself, drops the JIT, and nothing reports it.
 Everything simply runs at Rosetta's software-x87 speed, about 1/9th. Measure it,
 do not assume it:
 
-```sh
-bfme run tools/archive/benchmarks/cpubench32.exe              # want ~72 Miter/s
-BFME_NO_X87=1 bfme run tools/archive/benchmarks/cpubench32.exe # ~7.7 Miter/s
-```
+`bfme doctor` measures it: about 41 Miter/s with the JIT, 6 without.
 
 Both of these were live at once and cost a five minute skirmish load:
 
@@ -250,160 +171,18 @@ Both of these were live at once and cost a five minute skirmish load:
 2. **`X87_SIDECAR_ACTIVE` leaking to children.** The re-exec guard stopped an
    infinite loop but was inherited by every child process, so each one skipped
    wrapping itself. A launcher would wrap itself correctly and then spawn a game
-   with no JIT at all — which is exactly what the Arena does. `ntdll` now clears
+   with no JIT at all, which is exactly what the Arena does. `ntdll` now clears
    the variable once the handshake has completed, so children wrap themselves.
 
 Symptoms to recognise: the sidecar process exists (so it *looks* wired up), boot
 to first frame is roughly normal, and yet map loads take minutes and the frame
 rate sits well below the engine cap.
 
-## The x87 JIT is fast but not bit-exact, and lockstep needs bit-exact
+## Known limits
 
-BFME is a lockstep simulation. Only inputs cross the network; every client runs
-the same physics from them and trusts that everyone arrives at the same state. A
-single differing bit puts two clients on different timelines, and the game
-notices within seconds and calls it out of sync.
-
-`tools/x87check/x87exact.exe` measures whether the JIT computes the same bits as
-the x87 Rosetta emulates. It does not, and the shape of the difference is the
-important part:
-
-| | matches the correctly-rounded double |
-| --- | --- |
-| Rosetta's emulation | 10 of 10 sampled sine inputs |
-| the x87 JIT | 3 of 10, always one ulp high |
-
-That comparison is what makes this actionable. A Windows process runs x87 at the
-`0x027F` control word, 53-bit precision, and Wine hands out the same value
-(`tools/x87check/cwstart.exe` proves it). Intel computes internally to about 68
-bits and then rounds to 53, so at that setting Intel's answer *is* the
-correctly-rounded double in essentially every case. Rosetta reproduces it.
-
-So the JIT is not "differently rounded from Intel" in some unknowable way. It is
-simply not correctly rounded, because it uses a degree-7 minimax polynomial with
-three-step Cody-Waite reduction -- fast, and about a ulp off. Add, subtract,
-multiply, divide, `fsqrt`, `frndint`, `fabs`, `fchs` and `fscale` are all exact;
-`fsin`, `fcos`, `fsincos`, `f2xm1`, `fyl2x`, `fpatan`, `fprem` and the irrational
-constant loads are not.
-
-And it is not rare. `tools/x87check/x87diff.exe` sweeps 40,000 pseudorandom
-game-shaped inputs per opcode and diffs the two runs, with `fsqrt` as a control:
-
-| opcode | cases | differ | rate |
-| --- | --- | --- | --- |
-| `fsin` | 40000 | 25175 | 62.9% |
-| `fcos` | 40000 | 27997 | 70.0% |
-| `fsqrt` | 40000 | 0 | **0.0%** |
-| `f2xm1` | 40000 | 26771 | 66.9% |
-| `fpatan` | 40000 | 12317 | 30.8% |
-
-About two in three sine and cosine results differ from what a player on x86
-computes. One differing bit is enough: a 20,000-iteration rotate-and-normalise
-loop, the shape of unit movement, already lands on a different double.
-
-### What does not work
-
-`X87_STOCK_OPS=fsin,...` looks like the fix. It short-circuits the translate
-request, leaving deferred stack state that already-emitted code still owes, and
-returns garbage -- `tools/x87check/stockops-bug.c` reproduces it.
-
-Refusing those opcodes in `is_handled_x87` and returning `std::nullopt` from the
-dispatch, which is how `fclex`/`fldenv`/`fxsave` correctly reach stock, does not
-work either: the refused instructions then never execute at all. `fsin` leaves
-its input on the stack and the simulation loop returns NaN. `X87Cache.cpp` warns
-that transcendentals clash with stock's `{x22, w23}` helper-call ABI, and it is
-right. `w23` appears nowhere in the sidecar's code, only in that warning, so
-making the handoff work means reverse-engineering what Rosetta's own helper
-expects there. The attempt is kept at `patches/x87sidecar-0001-exact-mode.patch`,
-marked as broken.
-
-### What works
-
-Reproducing what x87 actually computes, in the JIT, with `X87_EXACT=1`. This is
-the opposite of making the transcendentals more accurate, which moves you away
-from your opponents rather than towards them. Each opcode turned out to have a
-specific discoverable quirk:
-
-| opcode | blocks in a real match | fast path | `X87_EXACT=1` |
-| --- | --- | --- | --- |
-| `fsin` | 67 | 63% differ | 0.01% |
-| `fcos` | 59 | 70% differ | 0.01% |
-| `fpatan` | 17 | 29% differ | 0% |
-| `fptan` | 15 | 39% differ | 0.03% |
-| `fsincos` | 2 | 0% | 0% |
-| `fyl2xp1` | 1 | 50% differ | 0% |
-| `f2xm1` | 1 | 67% differ | 0% in domain |
-
-It costs about a tenth of a second of level load and nothing measurable in
-play: 18.96 s against 18.85 s, both at 38.5 fps, back to back on one machine.
-`patches/x87sidecar-README.md` has the details and the traps.
-
-Turning the JIT off is not an option. It loads in 311 s against 19 s, and a
-real match is unplayable. The switch that did this has been removed rather than
-left standing as a suggestion.
-
-### What is still wrong
-
-The game still goes out of sync, reproduced locally. Three two-client runs
-pin down what causes it:
-
-| client A | client B | gameplay before the match ended |
-| --- | --- | --- |
-| `X87_EXACT=1` | `X87_EXACT=1` | 13+ minutes, still running |
-| `X87_EXACT=1` | `X87_EXACT=0` | ~10 seconds |
-| `X87_EXACT=1` | `BFME_NO_X87=1` | ~23 seconds |
-
-Two clients computing the same bits stay in sync indefinitely. Two clients
-whose arithmetic differs drop within seconds. The middle row is the one that
-settles it: both of those run the JIT and are equally fast, so speed, the
-relay and the two-prefix harness are all ruled out. What is left is the
-arithmetic.
-
-**And the remaining divergence is four transcendentals, at 0.005%.** Over
-500,000 samples through the normal launcher: `fsin` 6, `fptan` 10,
-`fsincos` 7, `fcos` 1, everything else zero. That is not "nearly exact" --
-`fsin` is called on the order of a million times in ten seconds of play, so
-one in twenty thousand is dozens of divergences before the match is a minute
-old.
-
-**It is not a precision problem.** Computing each of those 24 inputs to 140
-decimal digits and rounding correctly to 53 bits: on **13 of them our answer
-is the correctly rounded one and Rosetta's is not**, and on 11 it is the
-other way round. Both implementations sit within one ulp of the truth and
-disagree about which side. Making our sine more accurate moves the 13 and
-leaves the 11; it cannot reach zero.
-
-The only way to zero is to compute what Rosetta computes, rather than what is
-correct. Rosetta's transcendentals are integer fixed-point with no floating
-point instructions at all, reducing with 128-bit pi chunks
-(`0x243F6A8885A308D3`, `0x921FB54442D18469`) built with MOVZ/MOVK -- a
-deterministic, self-contained routine. Mirroring it, or calling it, is the
-next approach. A scalar call avoids what broke `X87_STOCK_OPS`, which handed
-over whole blocks and lost the x87 register stack in the process.
-
-**Fixed since the last revision of this file:** the constant loads. `fldpi`
-and friends now carry their real 64-bit mantissa through the shadow, so
-`fldpi; fstpt` gives x87's `4000C90FDAA22168C235` instead of `...C000`, and
-arithmetic on the constants was already exact. Also 80-bit values used as
-arithmetic operands, which went from 25-59% divergent to zero -- though a
-corrected opcode census shows BFME never does that: every one of the 19
-`fld m80` blocks in a skirmish feeds a store or a comparison.
-
-### How to test a change
-
-Two clients on this Mac, in separate Wine prefixes, playing each other over
-LAN. One runs the JIT under test and the other runs `BFME_NO_X87=1` as the
-stand-in for a Windows opponent. This shows the real "Out of Synch" dialog and
-needs no second machine and no online match. `patches/x87sidecar-README.md`
-lists the traps, of which the important one is to capture two frames a second
-and keep every file: the dialog appears and the match then falls back to a
-score screen that looks like an ordinary ending, so sparse sampling misses it
-and produces a confident wrong answer.
-
-`scratchpad/2p/watch4.sh` manages about five frames a second by resolving the
-window ids once and running nothing per frame; a watcher that called
-`winlist` and a python stats script per frame managed one frame every three
-seconds. Detect gameplay by brightness **above** a threshold, not below:
-gameplay is a sunlit map at mean ~85, the loading screen ~40 and the score
-screen ~28, and a test for a dark screen picks the score screen and starts
-capturing after the match has already ended.
+- **LAN games.** macOS grants Local Network access per app, and the apps here
+  (and the Wine processes they start) do not get the prompt, so LAN lobbies stay
+  empty. Online play through the Arena's relay is not affected. A Wine started
+  from Terminal does get access.
+- **Rosetta.** Apple says Rosetta will only run "certain older, unmaintained
+  games" from macOS 28; this needs Rosetta.

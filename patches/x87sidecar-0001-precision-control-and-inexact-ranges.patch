@@ -1,0 +1,808 @@
+diff --git a/rosetta_core/include/rosetta_core/Config.h b/rosetta_core/include/rosetta_core/Config.h
+index 3ce9860..fe1fe9d 100644
+--- a/rosetta_core/include/rosetta_core/Config.h
++++ b/rosetta_core/include/rosetta_core/Config.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdint>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ // ── x87 peephole-fusion identifiers ─────────────────────────────────────────
+@@ -46,6 +47,12 @@ struct RosettaConfig {
+     uint8_t fast_round;             // X87_FAST_ROUND            skip RC dispatch (round-to-nearest)
+     uint8_t disable_deferred_fxch;  // X87_DISABLE_DEFERRED_FXCH disable OPT-G
+     uint8_t disable_x87_ir;         // X87_DISABLE_X87_IR        disable IR optimisation pipeline
++    uint8_t x87_precision_control;   // X87_PRECISION_CONTROL (default on) round FADD/FSUB/
++                                     // FMUL/FDIV/FSQRT results to 24 bits when the guest
++                                     // control word selects PC=24, as real x87 does.
++                                     // Lockstep games set it (_controlfp(_PC_24); d3d9
++                                     // device creation does too), so ignoring it desyncs
++                                     // them against x86 players.
+     uint8_t disable_x87_single_fast;  // X87_DISABLE_SINGLE_FAST fall back to the generic
+                                       // per-op emitters for isolated (run==1) fld/fst/fstp
+     uint8_t enable_fma_contract;      // X87_ENABLE_FMA_CONTRACT   fold fmul+fadd/fsub into one
+@@ -211,6 +218,13 @@ struct RosettaConfig {
+     // localize a miscompile to "blocks with opcode X" in one run, then narrow
+     // by hash.  Resolved to opcode ids at env-parse time.
+     std::vector<uint16_t> x87_stock_ops;  // sorted, binary-searched
++    // X87_INEXACT_RANGES=LO-HI,...  guest code whose x87 results feed nothing a
++    // lockstep peer checks (texture encoding).  Replies there use the compact
++    // binary64 state with no native conversion at either end, no precision-
++    // control rounding and no stock handoff, as v1.6.0 did.  Safe only across
++    // calls made with an empty x87 stack, which is the MSVC ABI for functions
++    // that do not return a float.
++    std::vector<std::pair<uint32_t, uint32_t>> x87_inexact_ranges;
+ 
+     // X87_STOCK_BCD=0 keeps blocks containing FBLD / FBSTP in the sidecar.
+     // By default (1) the sidecar hands every such block to stock, whose
+diff --git a/rosetta_core/include/rosetta_core/CoreConfig.h b/rosetta_core/include/rosetta_core/CoreConfig.h
+index 304dc57..3900102 100644
+--- a/rosetta_core/include/rosetta_core/CoreConfig.h
++++ b/rosetta_core/include/rosetta_core/CoreConfig.h
+@@ -14,3 +14,7 @@ bool precise_faults_enabled();
+ // instruction after its first that accesses guest memory, so the probe
+ // covers every access.
+ bool precise_split_enabled();
++
++// Set by the loader for the request being translated: its guest pc lies in
++// X87_INEXACT_RANGES.  Requests are translated start to finish on one thread.
++extern thread_local bool g_x87_inexact_request;
+diff --git a/rosetta_core/include/rosetta_core/TranslatorX87Helpers.hpp b/rosetta_core/include/rosetta_core/TranslatorX87Helpers.hpp
+index 70af964..669855a 100644
+--- a/rosetta_core/include/rosetta_core/TranslatorX87Helpers.hpp
++++ b/rosetta_core/include/rosetta_core/TranslatorX87Helpers.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cassert>
+ #include <cstdint>
+ 
+ #include "rosetta_core/AssemblerHelpers.hpp"
+@@ -30,6 +31,55 @@ inline bool x87_fast_round_active(const TranslationResult& a1) {
+     return true;
+ }
+ 
++// Real x87 rounds the significand of FADD/FSUB/FMUL/FDIV/FSQRT results to the
++// precision-control width but keeps its 15-bit exponent.  The JIT keeps doubles,
++// which is exact for PC=53 and too precise for PC=24.  Rounding through binary32
++// would also clamp the exponent (1e-310 -> 0, 1e300 -> inf), so the significand
++// is rounded in place, ties to even, with integer NEON on the double's bits:
++//   t = ~(lsb ? -1 : 0) ; d = ((d + t) + 2^28) >> 29 << 29
++// The control word is read live because the guest flips it with FLDCW between
++// executions of a block.  Emitters leave different scratch pools free:
++//   GPR+FPR: LDRH Wc,[Xbase] ; TBNZ Wc,#9,skip ; round d in place using t
++//   2 FPRs:  mask c = PC is 53/64 ; round a copy into t ; BIF d,t,c
++static inline void emit_x87_round24_bits(AssemblerBuffer& buf, uint32_t d, uint32_t t,
++                                         uint32_t out) {
++    buf.emit(0x5F625400u | (d << 5) | t);    // SHL   Dt, Dd, #34   lsb (bit 29) -> bit 63
++    buf.emit(0x5F410400u | (t << 5) | t);    // SSHR  Dt, Dt, #63   -lsb
++    buf.emit(0x2E205800u | (t << 5) | t);    // NOT   Vt.8B         lsb - 1
++    buf.emit(0x5EE08400u | (t << 16) | (d << 5) | out);  // ADD Dout, Dd, Dt
++    buf.emit(0x7F632400u | (out << 5) | out);  // URSHR Dout, Dout, #29
++    buf.emit(0x5F5D5400u | (out << 5) | out);  // SHL   Dout, Dout, #29
++}
++inline void emit_x87_precision_round(TranslationResult& a1, AssemblerBuffer& buf, int Xbase,
++                                     int Dd) {
++    if (g_rosetta_config == nullptr || g_rosetta_config->x87_precision_control == 0 ||
++        g_x87_inexact_request) {
++        return;
++    }
++    const uint32_t d = static_cast<uint32_t>(Dd);
++    if (a1.free_gpr_mask != 0 && a1.free_fpr_mask != 0) {
++        const int w = alloc_free_gpr(a1);
++        const uint32_t t = static_cast<uint32_t>(alloc_free_fpr(a1));
++        emit_ldr_imm(buf, /*size=*/1, w, Xbase, /*imm12=*/0);
++        buf.emit(0x37000000u | (9u << 19) | (7u << 5) | static_cast<uint32_t>(w & 0x1F));  // TBNZ +28
++        emit_x87_round24_bits(buf, d, t, d);
++        free_fpr(a1, static_cast<int>(t));
++        free_gpr(a1, w);
++        return;
++    }
++    assert(__builtin_popcount(a1.free_fpr_mask) >= 2 &&
++           "X87_PRECISION_CONTROL: no free GPR+FPR and fewer than two free FPRs");
++    const uint32_t c = static_cast<uint32_t>(alloc_free_fpr(a1));
++    const uint32_t t = static_cast<uint32_t>(alloc_free_fpr(a1));
++    buf.emit(0x7D400000u | (static_cast<uint32_t>(Xbase & 0x1F) << 5) | c);  // LDR  Hc, [Xbase]
++    buf.emit(0x5F765400u | (c << 5) | c);                                     // SHL  Dc, Dc, #54
++    buf.emit(0x5F410400u | (c << 5) | c);                                     // SSHR Dc, Dc, #63
++    emit_x87_round24_bits(buf, d, t, t);
++    buf.emit(0x2EE01C00u | (c << 16) | (t << 5) | d);                         // BIF  Vd.8B, Vt.8B, Vc.8B
++    free_fpr(a1, static_cast<int>(t));
++    free_fpr(a1, static_cast<int>(c));
++}
++
+ // =============================================================================
+ // X87State layout constants  (all offsets within X87State, relative to Xbase)
+ //
+diff --git a/rosetta_core/src/ConfigEnv.cpp b/rosetta_core/src/ConfigEnv.cpp
+index c49df02..013eaaf 100644
+--- a/rosetta_core/src/ConfigEnv.cpp
++++ b/rosetta_core/src/ConfigEnv.cpp
+@@ -129,6 +129,10 @@ RosettaConfig load_config_from_env() {
+     // dispatch; 2 = "smart" per-block mode — skip it only in blocks with no
+     // control-word writer (see x87_fast_round_active).  Both are opt-in and
+     // speculative; 2 is strictly safer than 1.
++    {
++        const char* pc = std::getenv("X87_PRECISION_CONTROL");
++        cfg.x87_precision_control = (pc != nullptr && pc[0] == '0') ? 0 : 1;
++    }
+     if (const char* fr = std::getenv("X87_FAST_ROUND"); fr != nullptr && fr[0] != '\0') {
+         if (std::strcmp(fr, "2") == 0) {
+             cfg.fast_round = 2;
+@@ -248,6 +252,29 @@ RosettaConfig load_config_from_env() {
+                     cfg.x87_no_bridge_hash_list.size());
+     }
+ 
++    if (const char* v = std::getenv("X87_INEXACT_RANGES"); v != nullptr && v[0] != '\0') {
++        std::string s(v);
++        size_t pos = 0;
++        while (pos < s.size()) {
++            size_t comma = s.find(',', pos);
++            std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++            size_t dash = item.find('-');
++            if (dash == std::string::npos) {
++                std::fprintf(stderr, "[rosettax87] X87_INEXACT_RANGES: '%s' is not LO-HI\n", item.c_str());
++                std::abort();
++            }
++            const auto lo = static_cast<uint32_t>(std::strtoul(item.substr(0, dash).c_str(), nullptr, 0));
++            const auto hi = static_cast<uint32_t>(std::strtoul(item.substr(dash + 1).c_str(), nullptr, 0));
++            if (hi <= lo) {
++                std::fprintf(stderr, "[rosettax87] X87_INEXACT_RANGES: empty range '%s'\n", item.c_str());
++                std::abort();
++            }
++            cfg.x87_inexact_ranges.emplace_back(lo, hi);
++            if (comma == std::string::npos) break;
++            pos = comma + 1;
++        }
++        std::printf("[rosettax87] X87_INEXACT_RANGES: %zu ranges\n", cfg.x87_inexact_ranges.size());
++    }
+     if (const char* v = std::getenv("X87_STOCK_HASH_LIST"); v != nullptr && v[0] != '\0') {
+         parse_hash_list(v, cfg.x87_stock_hash_list);
+         std::printf("[rosettax87] X87_STOCK_HASH_LIST: %zu unique hashes\n",
+@@ -585,6 +612,15 @@ void print_env_help(std::FILE* out) {
+         "                                .<target-pid>.x87trace, refuses existing files\n"
+         "  X87_TRACE_STOP_NEGATIVE=1    freeze the trace on a negative ST(0) at exit;\n"
+         "                                execution continues unchanged\n"
++        "  X87_PRECISION_CONTROL=0       ignore the x87 precision-control field (default\n"
++        "                                ON rounds FADD/FSUB/FMUL/FDIV/FSQRT to 24 bits\n"
++        "                                when the guest selects PC=24, as real x87 does)\n"
++        "  X87_INEXACT_RANGES=LO-HI,...  guest pcs translated without native-state\n"
++        "                                conversion, precision-control rounding or\n"
++        "                                stock handoff: for code whose results no\n"
++        "                                lockstep peer checks (e.g. texture encoding)\n"
++        "  X87_INEXACT_EXE=name.exe      apply X87_INEXACT_RANGES only in the process\n"
++        "                                running that executable\n"
+         "  X87_STOCK_HASH_LIST=H,...     hand the listed blocks to stock Rosetta\n"
+         "                                entirely: every translate request in a block\n"
+         "                                whose IR-content hash is listed replies None,\n"
+diff --git a/rosetta_core/src/CoreConfig.cpp b/rosetta_core/src/CoreConfig.cpp
+index afb4ca2..6e3870c 100644
+--- a/rosetta_core/src/CoreConfig.cpp
++++ b/rosetta_core/src/CoreConfig.cpp
+@@ -4,6 +4,7 @@
+ #include "rosetta_core/TranslatorHelpers.hpp"
+ 
+ const RosettaConfig* g_rosetta_config = nullptr;
++thread_local bool g_x87_inexact_request = false;
+ 
+ void rosetta_set_config(const RosettaConfig* config) {
+     g_rosetta_config = config;
+diff --git a/rosetta_core/src/Translator.cpp b/rosetta_core/src/Translator.cpp
+index 92f12fb..2638f21 100644
+--- a/rosetta_core/src/Translator.cpp
++++ b/rosetta_core/src/Translator.cpp
+@@ -599,7 +599,8 @@ auto Translator::translate_instruction(TranslationResult* translation_result, IR
+     // Metadata-only ops and FXSAVE/FXRSTOR go to stock, which consumes
+     // native state directly. Every handled x87 reply uses compact state
+     // internally and must export native f80 after its cache is flushed.
+-    const bool native_boundary = is_x87_opcode(op) && op != kOpcodeName_fclex &&
++    const bool native_boundary = !g_x87_inexact_request && is_x87_opcode(op) &&
++                                 op != kOpcodeName_fclex &&
+                                  op != kOpcodeName_finit && op != kOpcodeName_fldenv &&
+                                  op != kOpcodeName_fstenv && op != kOpcodeName_fxsave &&
+                                  op != kOpcodeName_fxrstor;
+@@ -874,7 +875,7 @@ static auto translate_instruction_impl(TranslationResult* translation_result, IR
+                               : X87Cache::lookahead(instr_array, num_instrs, insn_idx);
+                 // X87_NATIVE_SLOTS: a run of only control-word moves skips
+                 // the TOP load (X87Cache::top_unused).
+-                bool only_cw = g_rosetta_config != nullptr && g_rosetta_config->native_slots;
++                bool only_cw = cache.native_slots != 0;
+                 for (int k = 0; k < run && only_cw; k++) {
+                     const auto o = instr_array[insn_idx + k].opcode();
+                     only_cw = o == kOpcodeName_fnstcw || o == kOpcodeName_fldcw;
+diff --git a/rosetta_core/src/TranslatorX87.cpp b/rosetta_core/src/TranslatorX87.cpp
+index c8d8808..567709b 100644
+--- a/rosetta_core/src/TranslatorX87.cpp
++++ b/rosetta_core/src/TranslatorX87.cpp
+@@ -623,6 +623,7 @@ auto translate_fadd(TranslationResult* a1, IRInstr* a2) -> void {
+         const int Wk = emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, depth_dst), Wd_tmp,
+                                     Dd_dst, Xst_base);
+         emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         emit_store_st_at_offset(buf, Xbase, Wk, Dd_dst, Xst_base);
+     } else {
+         // -----------------------------------------------------------------
+@@ -658,6 +659,7 @@ auto translate_fadd(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         // Step 5: add
+         emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+ 
+         // Step 6: store back to ST(0).
+         // Opt 3: addr_reg is a different free-pool register, so Wd_tmp still
+@@ -712,6 +714,7 @@ auto translate_faddp(TranslationResult* a1, IRInstr* a2) -> void {
+     const int Wk3 =
+         emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, depth_dst), Wd_tmp, Dd_dst, Xst_base);
+     emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+     emit_store_st_at_offset(buf, Xbase, Wk3, Dd_dst, Xst_base);
+ 
+     // Pop: TOP = (TOP + 1) & 7.  Wd_tmp is dead after emit_store_st_at_offset,
+@@ -791,8 +794,10 @@ auto translate_fsub(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         if (is_fsubr) {
+             emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);  // dst = src - dst
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         } else {
+             emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);  // dst = dst - src
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         }
+ 
+         emit_store_st_at_offset(buf, Xbase, Wk4, Dd_dst, Xst_base);
+@@ -821,8 +826,10 @@ auto translate_fsub(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         if (is_fsubr) {
+             emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);  // ST(0) = mem - ST(0)
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         } else {
+             emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);  // ST(0) = ST(0) - mem
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         }
+ 
+         // Opt 3: addr_reg is a separate free-pool register; Wd_tmp still holds
+@@ -883,8 +890,10 @@ auto translate_fsubp(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     if (is_fsubrp) {
+         emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);  // ST(i) = ST(0) - ST(i)
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+     } else {
+         emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);  // ST(i) = ST(i) - ST(0)
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+     }
+ 
+     emit_store_st_at_offset(buf, Xbase, Wk6, Dd_dst, Xst_base);
+@@ -966,8 +975,10 @@ auto translate_fdiv(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         if (is_fdivr) {
+             emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);  // dst = src / dst
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         } else {
+             emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);  // dst = dst / src
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         }
+ 
+         emit_store_st_at_offset(buf, Xbase, Wk7, Dd_dst, Xst_base);
+@@ -996,8 +1007,10 @@ auto translate_fdiv(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         if (is_fdivr) {
+             emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);  // ST(0) = mem / ST(0)
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         } else {
+             emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);  // ST(0) = ST(0) / mem
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         }
+ 
+         // Opt 3: addr_reg is a separate free-pool register; Wd_tmp still holds
+@@ -1058,8 +1071,10 @@ auto translate_fdivp(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     if (is_fdivrp) {
+         emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);  // ST(i) = ST(0) / ST(i)
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+     } else {
+         emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);  // ST(i) = ST(i) / ST(0)
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+     }
+ 
+     emit_store_st_at_offset(buf, Xbase, Wk9, Dd_dst, Xst_base);
+@@ -1172,6 +1187,7 @@ auto translate_fiadd(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: add
+     emit_fadd_f64(buf, Dd_st0, Dd_st0, Dd_int);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result back to ST(0).
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+@@ -1252,6 +1268,7 @@ auto translate_fmul(TranslationResult* a1, IRInstr* a2) -> void {
+         const int Wk11 = emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, depth_dst), Wd_tmp,
+                                       Dd_dst, Xst_base);
+         emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         emit_store_st_at_offset(buf, Xbase, Wk11, Dd_dst, Xst_base);
+ 
+         // Pop: TOP = (TOP + 1) & 7.  Wd_tmp is dead after emit_store_st_at_offset.
+@@ -1275,6 +1292,7 @@ auto translate_fmul(TranslationResult* a1, IRInstr* a2) -> void {
+         const int Wk12 = emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, depth_dst), Wd_tmp,
+                                       Dd_dst, Xst_base);
+         emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+         emit_store_st_at_offset(buf, Xbase, Wk12, Dd_dst, Xst_base);
+     } else {
+         // ---------------------------------------------------------------------
+@@ -1308,6 +1326,7 @@ auto translate_fmul(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+         // Step 5: multiply
+         emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++        emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+ 
+         // Step 6: store back to ST(0).
+         // Opt 3: addr_reg is a separate free-pool register; Wd_tmp still holds
+@@ -2180,6 +2199,7 @@ auto translate_fsqrt(TranslationResult* a1, IRInstr* /*a2*/) -> void {
+ 
+     const int Wk18 = emit_load_st(buf, Xbase, Wd_top, resolve_depth(*a1, 0), Wd_tmp, Dd, Xst_base);
+     emit_fsqrt_f64(buf, Dd, Dd);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd);
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+     emit_store_st_at_offset(buf, Xbase, Wk18, Dd, Xst_base);
+ 
+@@ -2502,6 +2522,7 @@ auto translate_fidiv(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: FDIV ST(0), integer
+     emit_fdiv_f64(buf, Dd_st0, Dd_st0, Dd_int);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result back to ST(0).
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+@@ -2548,6 +2569,7 @@ auto translate_fimul(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: FMUL ST(0), integer
+     emit_fmul_f64(buf, Dd_st0, Dd_st0, Dd_int);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result back to ST(0).
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+@@ -2593,6 +2615,7 @@ auto translate_fisub(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: FSUB ST(0) = ST(0) - integer
+     emit_fsub_f64(buf, Dd_st0, Dd_st0, Dd_int);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result back to ST(0).
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+@@ -2640,6 +2663,7 @@ auto translate_fidivr(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: FDIV Dd_st0, Dd_int, Dd_st0  — integer / ST(0)  (reversed)
+     emit_fdiv_f64(buf, Dd_st0, Dd_int, Dd_st0);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result back to ST(0).
+     // Opt 3: Wd_tmp still holds the ST(0) byte offset from emit_load_st above.
+@@ -3150,6 +3174,7 @@ auto translate_fisubr(TranslationResult* a1, IRInstr* a2) -> void {
+ 
+     // Step 5: FSUB Dd_st0, Dd_int, Dd_st0 — integer - ST(0) (REVERSED)
+     emit_fsub_f64(buf, Dd_st0, Dd_int, Dd_st0);
++    emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+ 
+     // Step 6: store result
+     emit_store_st_at_offset(buf, Xbase, Wk, Dd_st0, Xst_base);
+diff --git a/rosetta_core/src/TranslatorX87Fusion.cpp b/rosetta_core/src/TranslatorX87Fusion.cpp
+index c146d7e..75ebac9 100644
+--- a/rosetta_core/src/TranslatorX87Fusion.cpp
++++ b/rosetta_core/src/TranslatorX87Fusion.cpp
+@@ -276,21 +276,27 @@ static auto try_fuse_fld_arithp(TranslationResult* a1, IRInstr* fld_instr, IRIns
+     switch (arith) {
+         case kAdd:
+             emit_fadd_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+         case kSub:
+             emit_fsub_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+         case kSubR:
+             emit_fsub_f64(buf, Dd_st0, Dd_fld, Dd_st0);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+         case kMul:
+             emit_fmul_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+         case kDiv:
+             emit_fdiv_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+         case kDivR:
+             emit_fdiv_f64(buf, Dd_st0, Dd_fld, Dd_st0);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+             break;
+     }
+ 
+@@ -391,21 +397,27 @@ static auto try_fuse_fld_arith(TranslationResult* a1, IRInstr* fld_instr, IRInst
+     switch (arith) {
+         case kAdd:
+             emit_fadd_f64(buf, Dd_a, Dd_a, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+         case kSub:
+             emit_fsub_f64(buf, Dd_a, Dd_a, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+         case kSubR:
+             emit_fsub_f64(buf, Dd_a, Dd_b, Dd_a);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+         case kMul:
+             emit_fmul_f64(buf, Dd_a, Dd_a, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+         case kDiv:
+             emit_fdiv_f64(buf, Dd_a, Dd_a, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+         case kDivR:
+             emit_fdiv_f64(buf, Dd_a, Dd_b, Dd_a);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_a);
+             break;
+     }
+     free_fpr(*a1, Dd_b);
+@@ -1240,21 +1252,27 @@ static auto try_fuse_fld_arith_fstp(TranslationResult* a1, IRInstr* fld_instr, I
+     switch (arith) {
+         case kAdd:
+             emit_fadd_f64(buf, Dd_fld, Dd_fld, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+         case kSub:
+             emit_fsub_f64(buf, Dd_fld, Dd_fld, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+         case kSubR:
+             emit_fsub_f64(buf, Dd_fld, Dd_src, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+         case kMul:
+             emit_fmul_f64(buf, Dd_fld, Dd_fld, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+         case kDiv:
+             emit_fdiv_f64(buf, Dd_fld, Dd_fld, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+         case kDivR:
+             emit_fdiv_f64(buf, Dd_fld, Dd_src, Dd_fld);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+             break;
+     }
+ 
+@@ -1490,21 +1508,27 @@ static auto try_fuse_fld_arith_arithp(TranslationResult* a1, IRInstr* fld_instr,
+             switch (arith1) {
+                 case kAdd:
+                     emit_fadd_f64(buf, Dd_fld, Dd_fld, Dd_mem);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kSub:
+                     emit_fsub_f64(buf, Dd_fld, Dd_fld, Dd_mem);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kSubR:
+                     emit_fsub_f64(buf, Dd_fld, Dd_mem, Dd_fld);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kMul:
+                     emit_fmul_f64(buf, Dd_fld, Dd_fld, Dd_mem);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kDiv:
+                     emit_fdiv_f64(buf, Dd_fld, Dd_fld, Dd_mem);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kDivR:
+                     emit_fdiv_f64(buf, Dd_fld, Dd_mem, Dd_fld);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+             }
+             free_fpr(*a1, Dd_mem);
+@@ -1512,21 +1536,27 @@ static auto try_fuse_fld_arith_arithp(TranslationResult* a1, IRInstr* fld_instr,
+             switch (arith1) {
+                 case kAdd:
+                     emit_fadd_f64(buf, Dd_fld, Dd_fld, Dd_st0);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kSub:
+                     emit_fsub_f64(buf, Dd_fld, Dd_fld, Dd_st0);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kSubR:
+                     emit_fsub_f64(buf, Dd_fld, Dd_st0, Dd_fld);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kMul:
+                     emit_fmul_f64(buf, Dd_fld, Dd_fld, Dd_st0);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kDiv:
+                     emit_fdiv_f64(buf, Dd_fld, Dd_fld, Dd_st0);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+                 case kDivR:
+                     emit_fdiv_f64(buf, Dd_fld, Dd_st0, Dd_fld);
++                    emit_x87_precision_round(*a1, buf, Xbase, Dd_fld);
+                     break;
+             }
+         }
+@@ -1535,21 +1565,27 @@ static auto try_fuse_fld_arith_arithp(TranslationResult* a1, IRInstr* fld_instr,
+         switch (arith2) {
+             case kAdd:
+                 emit_fadd_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+             case kSub:
+                 emit_fsub_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+             case kSubR:
+                 emit_fsub_f64(buf, Dd_st0, Dd_fld, Dd_st0);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+             case kMul:
+                 emit_fmul_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+             case kDiv:
+                 emit_fdiv_f64(buf, Dd_st0, Dd_st0, Dd_fld);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+             case kDivR:
+                 emit_fdiv_f64(buf, Dd_st0, Dd_fld, Dd_st0);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_st0);
+                 break;
+         }
+     }
+@@ -2173,21 +2209,27 @@ static auto try_fuse_arithp_fstp(TranslationResult* a1, IRInstr* arithp_instr, I
+     switch (arith) {
+         case kAdd:
+             emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+         case kSub:
+             emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+         case kSubR:
+             emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+         case kMul:
+             emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+         case kDiv:
+             emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+         case kDivR:
+             emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+             break;
+     }
+ 
+@@ -2330,21 +2372,27 @@ static auto try_fuse_arith_fstp(TranslationResult* a1, IRInstr* arith_instr, IRI
+         switch (arith) {
+             case kAdd:
+                 emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kSub:
+                 emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kSubR:
+                 emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kMul:
+                 emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kDiv:
+                 emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kDivR:
+                 emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+         }
+     } else {
+@@ -2356,21 +2404,27 @@ static auto try_fuse_arith_fstp(TranslationResult* a1, IRInstr* arith_instr, IRI
+         switch (arith) {
+             case kAdd:
+                 emit_fadd_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kSub:
+                 emit_fsub_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kSubR:
+                 emit_fsub_f64(buf, Dd_dst, Dd_src, Dd_dst);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kMul:
+                 emit_fmul_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kDiv:
+                 emit_fdiv_f64(buf, Dd_dst, Dd_dst, Dd_src);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+             case kDivR:
+                 emit_fdiv_f64(buf, Dd_dst, Dd_src, Dd_dst);
++                emit_x87_precision_round(*a1, buf, Xbase, Dd_dst);
+                 break;
+         }
+     }
+@@ -2525,21 +2579,27 @@ static auto try_fuse_fstp_arith_fstp(TranslationResult* a1, IRInstr* fstp1_instr
+     switch (arith) {
+         case kAdd:
+             emit_fadd_f64(buf, Dd_b, Dd_b, Dd_c);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+         case kSub:
+             emit_fsub_f64(buf, Dd_b, Dd_b, Dd_c);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+         case kSubR:
+             emit_fsub_f64(buf, Dd_b, Dd_c, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+         case kMul:
+             emit_fmul_f64(buf, Dd_b, Dd_b, Dd_c);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+         case kDiv:
+             emit_fdiv_f64(buf, Dd_b, Dd_b, Dd_c);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+         case kDivR:
+             emit_fdiv_f64(buf, Dd_b, Dd_c, Dd_b);
++            emit_x87_precision_round(*a1, buf, Xbase, Dd_b);
+             break;
+     }
+     free_fpr(*a1, Dd_c);
+diff --git a/rosetta_core/src/X87IRLower.cpp b/rosetta_core/src/X87IRLower.cpp
+index 2b15de7..8846fe8 100644
+--- a/rosetta_core/src/X87IRLower.cpp
++++ b/rosetta_core/src/X87IRLower.cpp
+@@ -774,6 +774,7 @@ void lower(Context& ctx, TranslationResult* result) {
+                 }
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);
+                 emit_fadd_f64(buf, Dd, Dn, Dm);
++                emit_x87_precision_round(*result, buf, Xbase, Dd);
+                 break;
+             }
+             case Op::FSub: {
+@@ -785,6 +786,7 @@ void lower(Context& ctx, TranslationResult* result) {
+                 }
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);
+                 emit_fsub_f64(buf, Dd, Dn, Dm);
++                emit_x87_precision_round(*result, buf, Xbase, Dd);
+                 break;
+             }
+             case Op::FMul: {
+@@ -796,6 +798,7 @@ void lower(Context& ctx, TranslationResult* result) {
+                 }
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);
+                 emit_fmul_f64(buf, Dd, Dn, Dm);
++                emit_x87_precision_round(*result, buf, Xbase, Dd);
+                 break;
+             }
+             case Op::FDiv: {
+@@ -807,6 +810,7 @@ void lower(Context& ctx, TranslationResult* result) {
+                 }
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);
+                 emit_fdiv_f64(buf, Dd, Dn, Dm);
++                emit_x87_precision_round(*result, buf, Xbase, Dd);
+                 break;
+             }
+ 
+@@ -889,6 +893,7 @@ void lower(Context& ctx, TranslationResult* result) {
+                 }
+                 fprs.node_fpr[i] = static_cast<int8_t>(Dd);
+                 emit_fsqrt_f64(buf, Dd, Dn);
++                emit_x87_precision_round(*result, buf, Xbase, Dd);
+                 break;
+             }
+             case Op::FRndInt: {
+@@ -2487,6 +2492,11 @@ int compile_run(TranslationResult* result, IRInstr* instr_array, int64_t num_ins
+             gpr_available = g_rosetta_config->gpr_pool_limit;
+         }
+     }
++    // emit_x87_precision_round needs two scratch FPRs beside every arithmetic
++    // node's live values; the pressure model does not count them.
++    if (g_rosetta_config && g_rosetta_config->x87_precision_control && !g_x87_inexact_request) {
++        available -= 2;
++    }
+ 
+     // When a run's peak register pressure exceeds the pool, split it: retry
+     // with the prefix that ends just before the instruction whose node first
+diff --git a/rosetta_loader/src/main.cpp b/rosetta_loader/src/main.cpp
+index bec36de..b7e5fc0 100644
+--- a/rosetta_loader/src/main.cpp
++++ b/rosetta_loader/src/main.cpp
+@@ -37,6 +37,7 @@
+ #include "offset_finder.hpp"
+ #include "rosetta_core/Config.h"
+ #include "rosetta_core/ConfigEnv.h"
++#include <strings.h>
+ #include "rosetta_core/CoreConfig.h"
+ #include "rosetta_core/Opcode.h"
+ #include "rosetta_core/OpcodeCompatibility.h"
+@@ -1339,6 +1340,21 @@ int main(int argc, char* argv[]) try {
+     }
+ 
+     static RosettaConfig g_cfg = load_config_from_env();
++    // X87_INEXACT_EXE=<name.exe>: X87_INEXACT_RANGES are guest addresses inside
++    // one executable, and the environment is inherited by every Wine process.
++    // Keep the ranges only in the process running that executable.
++    if (const char* exe = getenv("X87_INEXACT_EXE"); exe != nullptr && exe[0] != '\0' &&
++                                                      !g_cfg.x87_inexact_ranges.empty()) {
++        std::string prog = argi + 1 < argc ? argv[argi + 1] : "";
++        const size_t slash = prog.find_last_of("\\/");
++        if (slash != std::string::npos) prog = prog.substr(slash + 1);
++        if (strcasecmp(prog.c_str(), exe) != 0) {
++            g_cfg.x87_inexact_ranges.clear();
++        } else {
++            std::fprintf(stdout, "[rosettax87] X87_INEXACT_RANGES active for %s\n", prog.c_str());
++            std::fflush(stdout);
++        }
++    }
+     rosetta_set_config(&g_cfg);
+     logsEnabled = g_cfg.loader_logs ? "1" : nullptr;
+ 
+diff --git a/rosetta_loader/src/sidecar.cpp b/rosetta_loader/src/sidecar.cpp
+index d4d76a0..90cfdce 100644
+--- a/rosetta_loader/src/sidecar.cpp
++++ b/rosetta_loader/src/sidecar.cpp
+@@ -2385,6 +2385,31 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
+     dumpBlockIfNew(parentTask, reinterpret_cast<uint64_t>(tr.ir_module_data), req.block,
+                    localIR, req.num_instrs);
+ 
++    // X87_INEXACT_RANGES selects by absolute guest pc: the module's base
++    // (IRModuleData::text_vmaddr_range, as dumpBlockIfNew reads it) plus the
++    // instruction's module offset.
++    g_x87_inexact_request = false;
++    if (g_rosetta_config != nullptr && !g_rosetta_config->x87_inexact_ranges.empty()) {
++        // Read on every request: Rosetta refills one IRModuleData per JIT
++        // translation, so a pointer-keyed cache returns a stale base.
++        const uint64_t mod_ptr = reinterpret_cast<uint64_t>(tr.ir_module_data);
++        IRModuleData mod{};
++        if (mod_ptr == 0 || !readParent(parentTask, mod_ptr, &mod, sizeof(mod))) {
++            fprintf(stdout, "[rosettax87] X87_INEXACT_RANGES: cannot read module 0x%llx\n",
++                    static_cast<unsigned long long>(mod_ptr));
++            fflush(stdout);
++            abort();
++        }
++        const uint64_t mod_base = mod.text_vmaddr_range;
++        const auto pc = static_cast<uint32_t>(mod_base + localIR[req.insn_idx].pc);
++        for (const auto& [lo, hi] : g_rosetta_config->x87_inexact_ranges) {
++            if (pc >= lo && pc < hi) {
++                g_x87_inexact_request = true;
++                break;
++            }
++        }
++    }
++
+     // X87_STOCK_HASH_LIST / X87_STOCK_OPS hand whole blocks to stock, by
+     // IR-content hash (profile::hash_ir_stream, the key the bridge and
+     // rollback lists use) or by contained opcode.  Under wow64 the sidecar
+@@ -2442,6 +2467,9 @@ TranslateOutcome processTranslateRequest(mach_port_t parentTask, const Translate
+                                                             localIR[i].opcode());
+             }
+         }
++        if (g_x87_inexact_request) {
++            stock_hash_hit = false;
++        }
+         if (stock_hash_hit) {
+             static int stock_hits = 0;
+             ++stock_hits;

@@ -7,17 +7,17 @@ Some parts carry additional constraints, which the GPL choice respects:
 - **`patches/*.patch`** are diffs against Wine, which is LGPL-2.1-or-later. LGPL-2.1
   section 3 permits applying the GPL to a copy, and "or later" covers GPL-3.0, so
   distributing these patches under GPL-3.0 is allowed. Wine upstream itself remains
-  LGPL — if you send any of this upstream, send it under Wine's licence, not this one.
+  LGPL; if you send any of this upstream, send it under Wine's licence, not this one.
 
 - **The release bundle** contains a compiled Wine, distributed under Wine's own
   LGPL-2.1-or-later. That carries a source-availability obligation, met by:
   the upstream tag `wine-11.17`, the patch files in `patches/`, and the exact
-  `configure` invocation in `README.md`. Keep those three accurate or the
+  `configure` invocation in `dist/RELEASING.md`. Keep those three accurate or the
   obligation is not met.
 
-- **`tools/x87sidecar/`** is a third-party binary from
-  https://github.com/Sonic-The-Hedgehog-LNK1123/rosetta-x87 and is redistributed
-  under its own licence, not this one. Check it before shipping the bundle widely.
+- **x87sidecar** in the release bundle is built from https://github.com/athei/x87sidecar
+  (tag `v1.9.1`, MIT) with the `patches/x87sidecar-*.patch` files applied, and is
+  distributed under its own licence.
 
 Nothing here contains or redistributes EA's game. The All in One Launcher is
 downloaded from bfmeladder.com at install time, not bundled.
