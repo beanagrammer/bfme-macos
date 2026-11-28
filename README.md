@@ -12,7 +12,7 @@ Open Terminal and paste:
 curl -fsSL https://raw.githubusercontent.com/beanagrammer/bfme-macos/main/install.sh | zsh
 ```
 
-The installer downloads a patched Wine (80 MB), then the All in One Launcher's
+The installer downloads a patched Wine (70 MB), then the All in One Launcher's
 installer from bfmeladder.com, whose window you follow as on Windows. When it
 finishes, three apps are in Launchpad:
 

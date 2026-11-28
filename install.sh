@@ -9,7 +9,7 @@
 set -eu
 TAG=v1
 SHA256=da61725b3beaa8ed75f4104813451b898bfb714c9adda7a1d8347bfd2efa4a11
-URL="https://github.com/beanagrammer/bfme-macos/releases/download/$TAG/bfme-macos-$TAG.tar.xz"
+URL="https://raw.githubusercontent.com/beanagrammer/bfme-macos/release-$TAG/bfme-macos-$TAG.tar.xz"
 LAUNCHER_URL="https://bfmeladder.com/download-go?app=aio"
 ROOT="$HOME/Library/Application Support/bfme-macos"
 

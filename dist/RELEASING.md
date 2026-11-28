@@ -1,7 +1,7 @@
 # Cutting a release
 
-`install.sh` downloads one bundle from a GitHub release and checks it against the
-SHA256 written into `install.sh`.
+`install.sh` downloads one bundle from the `release-<tag>` branch and checks it
+against the SHA256 written into `install.sh`.
 
 1. Build Wine 11.17 with `patches/0001`-`0003` (see `patches/README.md`), with the
    x86_64 support libraries (freetype, gnutls, MoltenVK, SDL) in
@@ -25,7 +25,13 @@ SHA256 written into `install.sh`.
 2. `./dist/build-release.sh v2 path/to/wine-build`. It builds x87sidecar with our
    patches, refuses to package a bundle whose x87 JIT does not accelerate, and
    prints the SHA256.
-3. `gh release create v2 dist/bfme-macos-v2.tar.xz --title "BFME for macOS v2"`
+3. Publish it on its own orphan branch, so `main` stays small:
+
+   ```sh
+   cd "$(mktemp -d)" && git init -q && git checkout -q --orphan release-v2
+   cp <repo>/dist/bfme-macos-v2.tar.xz . && git add . && git commit -qm "v2 release bundle"
+   git push git@github.com:beanagrammer/bfme-macos.git release-v2
+   ```
 4. Set `TAG` and `SHA256` at the top of `install.sh` and push.
 5. Test: `./uninstall.sh`, then the README's install line, from a Mac account
    that has never had it, through to the Arena's system test.
