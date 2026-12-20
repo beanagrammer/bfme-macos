@@ -56,11 +56,19 @@ chmod +x "$APP/bfme"
 print -r -- "$TAG" > "$STAGE/bfme-macos/VERSION"
 
 echo "==> checks"
-# The benchmark below runs on this Mac, so it cannot see this.
+# The benchmark below runs on this Mac, so it cannot see either of these.
 [ -z "$(find "$STAGE/bfme-macos" -type l -lname '/*')" ] || die "the bundle has symlinks to absolute paths: $(find "$STAGE/bfme-macos" -type l -lname '/*')"
 for lib in libfreetype.6 libgnutls.30 libMoltenVK libSDL2-2.0.0; do
   [ -f "$STAGE/bfme-macos/wine/deps/lib/$lib.dylib" ] || die "wine/deps/lib/$lib.dylib is missing from the bundle"
 done
+# A weak import is a function newer than the deployment target. Wine calls it
+# without checking, so on a macOS that lacks it that is a jump to NULL. The
+# OpenCL ones are old functions and exist everywhere.
+WEAK=$(for f in "$STAGE"/bfme-macos/wine/lib/wine/x86_64-unix/*.so "$STAGE/bfme-macos/wine/bin/wineserver"; do
+         nm -m "$f" 2>/dev/null | awk -v f="${f:t}" '/\(undefined\) weak external/ && !/\(from OpenCL\)/ { print "  " f ": " $4 }'
+       done)
+[ -z "$WEAK" ] || die "Wine would crash on older macOS versions, which lack these functions (see RELEASING.md):
+$WEAK"
 # The x87 JIT fails silently: the sidecar starts and accelerates nothing.
 bench() {
   env WINEPREFIX="$STAGE/prefix" WINEDEBUG=-all DYLD_LIBRARY_PATH="$STAGE/bfme-macos/wine/deps/lib" \
