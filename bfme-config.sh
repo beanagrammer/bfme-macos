@@ -12,6 +12,7 @@
 # So the resolution is fixed and the display adapts instead:
 #   - a Wine virtual desktop at least 2560x1440 gives the Arena that coordinate space
 #   - Retina mode shows it at half size, so the macOS display mode is never touched
+#     (a non-Retina display of 2560x1440 or more shows it 1:1 instead)
 #   - ConstrainWindows=N stops Cocoa pushing the window below the menu bar, which
 #     would shift every coordinate down by the menu bar height
 set -u
@@ -122,19 +123,33 @@ bfme_screen_points() {
   print -r -- "$wh"
 }
 
-# The virtual desktop fills the screen (two Win32 pixels per point) so the strip
-# beside the 16:9 game is Wine's black desktop rather than whatever is behind it.
+# Win32 pixels per point: 2 (Retina mode), or 1 on a non-Retina main display the
+# game fits on. At 2 the game would cover only a quarter of a 2560x1440 monitor;
+# at 1 it would not fit on a smaller one.
+bfme_screen_scale() {
+  local wh backing
+  wh=$(bfme_screen_points) || exit 1
+  backing=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor' 2>/dev/null)
+  if [ "$backing" = 1 ] && [ "${wh%% *}" -ge $GAME_W ] && [ "${wh##* }" -ge $GAME_H ]; then print 1; else print 2; fi
+}
+
+# The virtual desktop fills the screen so the strip beside the 16:9 game is
+# Wine's black desktop rather than whatever is behind it.
 bfme_desktop_size() {
-  local wh; wh=$(bfme_screen_points) || exit 1
-  awk -v w="${wh%% *}" -v h="${wh##* }" -v gw=$GAME_W -v gh=$GAME_H \
-    'BEGIN { dw = int(w * 2 + 0.5); dh = int(h * 2 + 0.5);
+  local wh scale
+  wh=$(bfme_screen_points) || exit 1
+  scale=$(bfme_screen_scale) || exit 1
+  awk -v w="${wh%% *}" -v h="${wh##* }" -v s="$scale" -v gw=$GAME_W -v gh=$GAME_H \
+    'BEGIN { dw = int(w * s + 0.5); dh = int(h * s + 0.5);
              if (dw < gw) dw = gw; if (dh < gh) dh = gh; printf "%dx%d", dw, dh }'
 }
 
 # Wine-side settings. Safe to run against a brand new prefix.
 bfme_configure_wine() {
-  local desktop reg regout applied expect previous
+  local desktop scale retina reg regout applied expect previous
   desktop=$(bfme_desktop_size) || exit 1
+  scale=$(bfme_screen_scale) || exit 1
+  if [ "$scale" = 2 ]; then retina=y; else retina=n; fi
   # The desktop size is fixed when wineserver starts, so notice a change.
   previous=$(bfme_wine reg query 'HKCU\Software\Wine\Explorer\Desktops' /v Default 2>/dev/null \
              | sed -n 's/.*REG_SZ[[:space:]]*//p' | tr -d '[:space:]')
@@ -143,7 +158,7 @@ bfme_configure_wine() {
   {
     printf 'REGEDIT4\n\n'
     printf '[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\n'
-    printf '"RetinaMode"="y"\n"RetinaScale"="2"\n"ConstrainWindows"="N"\n\n'
+    printf '"RetinaMode"="%s"\n"RetinaScale"="2"\n"ConstrainWindows"="N"\n\n' "$retina"
     printf '[HKEY_CURRENT_USER\\Software\\Wine\\Explorer]\n"Desktop"="Default"\n\n'
     printf '[HKEY_CURRENT_USER\\Software\\Wine\\Explorer\\Desktops]\n"Default"="%s"\n\n' "$desktop"
     printf '[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\n"renderer"="gl"\n\n'
@@ -154,7 +169,7 @@ bfme_configure_wine() {
   rm -f "$reg"
   # printf, not echo: zsh's echo eats the backslashes in registry paths.
   applied=$(bfme_wine reg query 'HKCU\Software' /s 2>/dev/null) || bfme_die "could not read back the Wine settings"
-  for expect in "RetinaMode.*y" "ConstrainWindows.*N" "Desktop.*Default" "Default.*$desktop" "DisableHWAcceleration.*0x1"; do
+  for expect in "RetinaMode.*$retina" "ConstrainWindows.*N" "Desktop.*Default" "Default.*$desktop" "DisableHWAcceleration.*0x1"; do
     printf '%s\n' "$applied" | grep -qE "$expect" || bfme_die "Wine setting did not apply: $expect"
   done
   # wineserver writes the registry back only on a clean exit, so -k, never -9.
