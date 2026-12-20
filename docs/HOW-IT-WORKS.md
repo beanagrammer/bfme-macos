@@ -89,6 +89,11 @@ mode is never changed. The Wine virtual desktop is the whole screen at the same
 scale (3456x2234 on a 1728x1117-point screen), so the strip beside the 16:9 game
 is Wine's black desktop rather than a hole showing what is behind it.
 
+On a non-Retina display of 2560x1440 points or more, Retina mode is off and the
+game is shown 1:1: at two pixels per point it would cover a quarter of a
+2560x1440 monitor. Smaller non-Retina displays keep Retina mode, because the game
+would not fit on them at 1:1.
+
 A fractional scale would fill the screen, and breaks clicking: macOS offers a GL
 window either 1x or the display's full backing scale, so with a fraction the
 window's geometry follows the fraction while its contents are drawn at 2, and

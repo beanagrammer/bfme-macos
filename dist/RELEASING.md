@@ -16,9 +16,16 @@ against the SHA256 written into `install.sh`.
      --without-alsa --without-oss --without-capi --without-gphoto --without-sane \
      --without-usb --without-udev --without-v4l2 --without-inotify \
      --without-opengl --with-mingw --with-vulkan --with-coreaudio \
-     --with-freetype --with-gnutls --with-sdl
+     --with-freetype --with-gnutls --with-sdl ac_cv_func_pipe2=no
    make -j8
    ```
+
+   `ac_cv_func_pipe2=no` matters with the macOS 27 SDK, which has `pipe2`. macOS
+   26 does not, and there every Wine process dies in `server_pipe()` calling NULL.
+   Lowering `MACOSX_DEPLOYMENT_TARGET` does not help: configure only checks that
+   `pipe2` links, so Wine still uses it, as a weak import. Without `pipe2` Wine
+   uses `pipe` and `fcntl`. `build-release.sh` refuses to package a Wine with such
+   imports; turn off any new one it names the same way.
 
    Never start this Wine through `nohup`: SIP strips `DYLD_LIBRARY_PATH` and WPF
    apps then crash in font code.
