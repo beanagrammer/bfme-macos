@@ -28,7 +28,12 @@ cmd_setup() {
   if [ ! -f "$BFME_PREFIX_DIR/system.reg" ]; then
     print -r -- "  creating it (takes a minute)"
     mkdir -p "$BFME_PREFIX_DIR" || bfme_die "could not create $BFME_PREFIX_DIR"
-    bfme_wine wineboot --init >/dev/null 2>&1 || bfme_die "wineboot failed"
+    # wineserver writes system.reg even then, and the next setup would take it
+    # for a finished prefix.
+    bfme_wine wineboot --init >/dev/null 2>&1 || {
+      bfme_wineserver -k 2>/dev/null; bfme_wineserver -w; rm -f "$BFME_PREFIX_DIR/system.reg"
+      bfme_die "wineboot failed"
+    }
     bfme_wineserver -w
     [ -f "$BFME_PREFIX_DIR/system.reg" ] || bfme_die "the prefix was not created"
   fi

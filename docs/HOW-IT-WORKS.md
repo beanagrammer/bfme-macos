@@ -178,6 +178,15 @@ Symptoms to recognise: the sidecar process exists (so it *looks* wired up), boot
 to first frame is roughly normal, and yet map loads take minutes and the frame
 rate sits well below the engine cap.
 
+## The startup benchmark
+
+With no `IdealStaticGameLOD` or no `AudioLOD` in `Options.ini`, and a CPU it does
+not recognise, the game benchmarks the CPU before it opens its main window. On an
+M3 Pro with macOS 26.6 that corrupted the heap on every launch, with or without
+the x87 JIT: a black 800x600 splash, then a crash dialog and a `DUMP-*.dmp` in
+the game folder after about 40 seconds. `bfme` saves both keys if they are
+missing, which skips the benchmark.
+
 ## Known limits
 
 - **LAN games.** macOS grants Local Network access per app, and the apps here
