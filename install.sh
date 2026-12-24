@@ -80,8 +80,15 @@ if [ -z "${BFME_SKIP_LAUNCHER:-}" ] && [ ! -d "$ROOT/prefix/drive_c/users/$USER/
   print -r -- "  downloading it from bfmeladder.com (about 270 MB)"
   curl -fL --progress-bar -o "$SETUP.part" "$LAUNCHER_URL" || die "launcher download failed"
   mv "$SETUP.part" "$SETUP"
-  print -r -- "  running its installer: follow its window, then come back here"
-  "$ROOT/app/bfme" run "$SETUP" || die "the launcher installer did not complete"
+  print -r -- "  running its installer: if a window asks something, answer it"
+  # It ends by starting the launcher, without the settings the BFME Launcher app
+  # applies first, so stop that copy; the user opens the app instead.
+  "$ROOT/app/bfme" run "$SETUP" >/dev/null 2>&1 &
+  while kill -0 $! 2>/dev/null && ! pgrep -f '^C:.*AllInOneLauncher\.exe' >/dev/null; do sleep 2; done
+  sleep 5
+  "$ROOT/app/bfme" stop
+  [ -f "$ROOT/prefix/drive_c/users/$USER/AppData/Roaming/BFME All In One Launcher/AllInOneLauncher.exe" ] \
+    || die "the launcher installer did not complete"
   rm -f "$SETUP"
 fi
 

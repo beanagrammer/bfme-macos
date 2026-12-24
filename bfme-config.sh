@@ -28,6 +28,7 @@ BFME_GAME_EXE="$BFME_PREFIX_DIR/drive_c/BFME1/lotrbfme.exe"
 
 bfme_die() {
   print -r -- "FATAL: $*" >&2
+  [ -n "${BFME_LAUNCH_LOCK:-}" ] && rmdir "$BFME_LAUNCH_LOCK" 2>/dev/null
   # Launched from an app there is no terminal to read this in.
   [ -t 2 ] || osascript -e 'on run argv' -e 'display alert "BFME" message (item 1 of argv) as critical' \
     -e 'end run' "$*" >/dev/null 2>&1
@@ -99,19 +100,26 @@ bfme_wineserver() {
 # PIDs of our Wine processes whose command line matches $1. Wine overwrites a
 # process's argv and environment with the Windows command line, so identify ours
 # by what it has mapped: other Wine installs (CrossOver, Whisky, Homebrew wine)
-# map their own runtime.
+# map their own runtime. "start.exe /exec <program>" is Wine's helper for starting
+# a program, not the program, and can outlive it.
 bfme_pids() {
   local pid
   for pid in $(pgrep -f "$1"); do
+    [[ "$(ps -o command= -p "$pid")" == "start.exe /exec "* ]] && continue
     lsof -a -p "$pid" -d txt -Fn 2>/dev/null | grep -qF "n$BFME_WINE_ROOT/" && print -r -- "$pid"
   done
 }
 
 # Stop everything running in our prefix. wineserver -k is Wine's own way and
-# lets it save the registry.
+# lets it save the registry; it can leave a few processes behind.
 bfme_stop_all() {
+  local pid
   bfme_wineserver -k 2>/dev/null
   sleep 2
+  for pid in $(pgrep -f '^(C:|start\.exe /exec )'); do
+    lsof -a -p "$pid" -d txt -Fn 2>/dev/null | grep -qF "n$BFME_WINE_ROOT/" && kill -9 "$pid" 2>/dev/null
+  done
+  return 0
 }
 
 # Main display size in points.
@@ -164,10 +172,13 @@ bfme_configure_wine() {
   fi
 }
 
-# Game-side settings: the resolution the Arena's coordinates need.
+# Game-side settings: the resolution the Arena's coordinates need, and a detail
+# level. Without a saved IdealStaticGameLOD and AudioLOD the game benchmarks the
+# CPU at startup, and under Rosetta that benchmark can corrupt the heap and crash.
+# Levels already saved are the player's and are kept.
 bfme_configure_game() {
   local dir="$BFME_PREFIX_DIR/drive_c/users/$USER/AppData/Roaming/My Battle for Middle-earth Files"
-  local options="$dir/Options.ini"
+  local options="$dir/Options.ini" default
   mkdir -p "$dir" || bfme_die "could not create $dir"
   if [ ! -f "$options" ]; then
     print -r -- "Resolution = ${GAME_W} ${GAME_H}" > "$options"
@@ -176,6 +187,9 @@ bfme_configure_game() {
   else
     print -r -- "Resolution = ${GAME_W} ${GAME_H}" >> "$options"
   fi
+  for default in "AudioLOD = High" "IdealStaticGameLOD = UltraHigh" "StaticGameLOD = UltraHigh"; do
+    grep -q "^${default%% *} = " "$options" || print -r -- "$default" >> "$options"
+  done
   grep -q "^Resolution = ${GAME_W} ${GAME_H}$" "$options" || bfme_die "could not set the resolution in $options"
 }
 
